@@ -20,6 +20,16 @@
 
 #define RELAY_MAX_CLIENTS 256
 
+/* Rebinds observed this relay session (old id -> new id). Endpoint ids are
+   unique per session, so an entry is valid until the relay restarts. Bounded
+   so misbehaving clients cannot grow it unbounded. */
+#define RELAY_MAX_REBINDS 1024
+
+typedef struct relay_rebind_entry_t {
+  uint32_t old_endpoint_id;
+  uint32_t new_endpoint_id;
+} relay_rebind_entry_t;
+
 typedef struct relay_client_entry_t {
   uint32_t endpoint_id;
   void* connection;     /* HQUIC connection handle */
@@ -57,6 +67,8 @@ typedef struct relay_server_t {
   relay_client_entry_t clients[RELAY_MAX_CLIENTS];
   size_t num_clients;
   uint32_t next_endpoint_id;
+  relay_rebind_entry_t rebinds[RELAY_MAX_REBINDS];
+  size_t rebind_count;
   scheduler_pool_t* pool;
   pd_loop_t* loop;
   platform_thread_t* thread;

@@ -1836,6 +1836,36 @@ int wire_relay_received_decode(cbor_item_t* item, wire_relay_received_t* msg) {
   return 0;
 }
 
+// --- RelayRebind ---
+
+cbor_item_t* wire_relay_rebind_encode(const wire_relay_rebind_t* msg) {
+  cbor_item_t* array = cbor_new_definite_array(3);
+  cbor_item_t* item;
+
+  item = cbor_build_uint8(WIRE_RELAY_REBIND);
+  (void)cbor_array_push(array, item);
+  cbor_decref(&item);
+
+  item = cbor_build_uint32(msg->old_endpoint_id);
+  (void)cbor_array_push(array, item);
+  cbor_decref(&item);
+
+  item = cbor_build_uint32(msg->new_endpoint_id);
+  (void)cbor_array_push(array, item);
+  cbor_decref(&item);
+
+  return array;
+}
+
+int wire_relay_rebind_decode(cbor_item_t* item, wire_relay_rebind_t* msg) {
+  if (!cbor_isa_array(item) || cbor_array_size(item) < 3) return -1;
+  uint8_t type_byte;
+  if (_array_get_uint8(item, 0, &type_byte) != 0 || type_byte != WIRE_RELAY_REBIND) return -1;
+  if (_array_get_uint32(item, 1, &msg->old_endpoint_id) != 0) return -1;
+  if (_array_get_uint32(item, 2, &msg->new_endpoint_id) != 0) return -1;
+  return 0;
+}
+
 // --- RelayChallenge ---
 
 cbor_item_t* wire_relay_challenge_encode(const wire_relay_challenge_t* msg) {
@@ -2574,6 +2604,11 @@ void wire_relay_send_destroy(wire_relay_send_t* msg) {
 void wire_relay_received_destroy(wire_relay_received_t* msg) {
   if (msg == NULL) return;
   free(msg->payload);
+  free(msg);
+}
+
+void wire_relay_rebind_destroy(wire_relay_rebind_t* msg) {
+  if (msg == NULL) return;
   free(msg);
 }
 

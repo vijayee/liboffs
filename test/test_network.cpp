@@ -2683,6 +2683,53 @@ TEST_F(ConnectionManagerTest, InitDeinit) {
   EXPECT_EQ(mgr.max_connections, 128u);
 }
 
+/* Relay endpoint rebind (OFFS staleness fix): a re-registration moves a
+   live relay-verified peer's cached endpoint id; ghosts and unconnected
+   entries cache the stale id forever and must not be rebound. */
+TEST_F(ConnectionManagerTest, RelayRebindUpdatesMatchingConnectedPeer) {
+  node_id_t peer_id;
+  memset(peer_id.hash, 0x11, NODE_ID_HASH_SIZE);
+  node_id_t ghost_id;
+  memset(ghost_id.hash, 0x22, NODE_ID_HASH_SIZE);
+  node_id_t other_id;
+  memset(other_id.hash, 0x33, NODE_ID_HASH_SIZE);
+
+  peer_connection_t* peer = connection_manager_add(&mgr, &peer_id, NULL, NULL);
+  ASSERT_NE(peer, (peer_connection_t*)NULL);
+  peer->relay_endpoint_id = 1;
+  peer->connected = true;
+
+  peer_connection_t* ghost = connection_manager_add(&mgr, &ghost_id, NULL, NULL);
+  ASSERT_NE(ghost, (peer_connection_t*)NULL);
+  ghost->relay_endpoint_id = 1;  /* stale from a dead relay session */
+  ghost->connected = false;
+
+  peer_connection_t* other = connection_manager_add(&mgr, &other_id, NULL, NULL);
+  ASSERT_NE(other, (peer_connection_t*)NULL);
+  other->relay_endpoint_id = 7;
+  other->connected = true;
+
+  size_t updated = network_apply_relay_rebind(&mgr, 1, 97);
+  EXPECT_EQ(updated, 1u);
+  EXPECT_EQ(peer->relay_endpoint_id, 97u);
+  EXPECT_EQ(ghost->relay_endpoint_id, 1u);
+  EXPECT_EQ(other->relay_endpoint_id, 7u);
+}
+
+TEST_F(ConnectionManagerTest, RelayRebindIgnoresInvalidEndpoints) {
+  node_id_t peer_id;
+  memset(peer_id.hash, 0x11, NODE_ID_HASH_SIZE);
+  peer_connection_t* peer = connection_manager_add(&mgr, &peer_id, NULL, NULL);
+  ASSERT_NE(peer, (peer_connection_t*)NULL);
+  peer->relay_endpoint_id = 1;
+  peer->connected = true;
+
+  EXPECT_EQ(network_apply_relay_rebind(&mgr, 0, 97), 0u);
+  EXPECT_EQ(network_apply_relay_rebind(&mgr, 1, 0), 0u);
+  EXPECT_EQ(network_apply_relay_rebind(&mgr, 1, 97), 1u);
+  EXPECT_EQ(peer->relay_endpoint_id, 97u);
+}
+
 TEST_F(ConnectionManagerTest, AddLookupRemove) {
   node_id_t id1 = {};
   memset(id1.hash, 0xAA, NODE_ID_HASH_SIZE);

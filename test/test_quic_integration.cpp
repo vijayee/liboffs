@@ -553,6 +553,61 @@ TEST(WireRoundtrip, RelaySend) {
   free(result.payload);
 }
 
+TEST(WireRoundtrip, RelayRebind) {
+  wire_relay_rebind_t original = {};
+  original.old_endpoint_id = 1;
+  original.new_endpoint_id = 97;
+
+  cbor_item_t* encoded = wire_relay_rebind_encode(&original);
+  ASSERT_NE(encoded, nullptr);
+
+  unsigned char* buf = nullptr;
+  size_t buf_len = 0;
+  size_t written = cbor_serialize_alloc(encoded, &buf, &buf_len);
+  cbor_decref(&encoded);
+  ASSERT_GT(written, (size_t)0);
+  ASSERT_NE(buf, nullptr);
+
+  struct cbor_load_result load_result;
+  cbor_item_t* decoded = cbor_load(buf, buf_len, &load_result);
+  free(buf);
+  ASSERT_NE(decoded, nullptr);
+  ASSERT_EQ(load_result.error.code, CBOR_ERR_NONE);
+
+  wire_relay_rebind_t result = {};
+  int rc = wire_relay_rebind_decode(decoded, &result);
+  cbor_decref(&decoded);
+  EXPECT_EQ(rc, 0);
+  EXPECT_EQ(result.old_endpoint_id, original.old_endpoint_id);
+  EXPECT_EQ(result.new_endpoint_id, original.new_endpoint_id);
+
+  /* Destroy frees the payload-bearing structs; rebind has no payload.
+     The heap-shell contract is exercised via the actor-message path. */
+  wire_relay_rebind_t* shell = (wire_relay_rebind_t*)malloc(sizeof(wire_relay_rebind_t));
+  ASSERT_NE(shell, nullptr);
+  shell->old_endpoint_id = 0;
+  shell->new_endpoint_id = 0;
+  wire_relay_rebind_destroy(shell);
+}
+
+// Malformed rebind: wrong type byte must refuse to decode.
+TEST(WireRoundtrip, RelayRebindRejectsWrongType) {
+  cbor_item_t* array = cbor_new_definite_array(3);
+  cbor_item_t* item = cbor_build_uint8(WIRE_RELAY_SEND);
+  (void)cbor_array_push(array, item);
+  cbor_decref(&item);
+  item = cbor_build_uint32(5);
+  (void)cbor_array_push(array, item);
+  cbor_decref(&item);
+  item = cbor_build_uint32(6);
+  (void)cbor_array_push(array, item);
+  cbor_decref(&item);
+
+  wire_relay_rebind_t result = {};
+  EXPECT_EQ(wire_relay_rebind_decode(array, &result), -1);
+  cbor_decref(&array);
+}
+
 TEST(WireRoundtrip, AddrRequest) {
   wire_addr_request_t original = {};
   original.message_id = 0x12345678ABCDEF01ULL;
@@ -869,6 +924,75 @@ TEST(QuicIntegration, NetworkCreateDestroyNoHandleLeak) {
 #endif
 }
 #endif /* _WIN32 */
+
+/* OFFS-277 probe: a relay-client retry re-opens a NEW configuration on the
+   SHARED quic_listener registration and calls ConfigurationLoadCredential a
+   second time (same PEM files the listener already loaded). This test
+   isolates that msquic surface: two LoadCredential calls for two
+   configurations on the SAME registration, same PEM pair. */
+TEST(QuicIntegration, SharedRegistrationSecondCredentialLoad) {
+#ifndef HAS_MSQUIC
+  GTEST_SKIP() << "msquic not available";
+#else
+  const QUIC_API_TABLE* msquic = nullptr;
+  if (!try_init_msquic(&msquic)) {
+    GTEST_SKIP() << "msquic initialization failed";
+  }
+
+  char* cert_path = nullptr;
+  char* key_path = nullptr;
+  ASSERT_EQ(test_generate_ssl_certs(&cert_path, &key_path), 0);
+
+  QUIC_REGISTRATION_CONFIG reg_config = {"offs_probe", QUIC_EXECUTION_PROFILE_LOW_LATENCY};
+  HQUIC registration = nullptr;
+  ASSERT_EQ(QUIC_SUCCEEDED(msquic->RegistrationOpen(&reg_config, &registration)), TRUE);
+  ASSERT_NE(registration, nullptr);
+
+  QUIC_BUFFER alpn = { sizeof("offs_relay") - 1, (uint8_t*)"offs_relay" };
+  QUIC_SETTINGS settings = {0};
+
+  /* First configuration + load (the listener's relay-client initial connect). */
+  HQUIC config1 = nullptr;
+  ASSERT_EQ(QUIC_SUCCEEDED(msquic->ConfigurationOpen(registration, &alpn, 1, &settings,
+                                                     sizeof(settings), nullptr, &config1)), TRUE);
+  QUIC_CREDENTIAL_CONFIG cred1 = {};
+  QUIC_CERTIFICATE_FILE file1 = {};
+  file1.CertificateFile = cert_path;
+  file1.PrivateKeyFile = key_path;
+  cred1.Type = (QUIC_CREDENTIAL_TYPE)QUIC_CREDENTIAL_TYPE_CERTIFICATE_FILE;
+  cred1.CertificateFile = &file1;
+  cred1.Flags = QUIC_CREDENTIAL_FLAG_CLIENT
+              | QUIC_CREDENTIAL_FLAG_NO_CERTIFICATE_VALIDATION;
+  QUIC_STATUS first = msquic->ConfigurationLoadCredential(config1, &cred1);
+
+  // Mirror the retry sequence exactly (relay_client SHUTDOWN_COMPLETE
+  // cleanup): close the FIRST configuration before opening the retry one.
+  msquic->ConfigurationClose(config1);
+
+  /* Second configuration on the SAME registration + load (the relay-client
+     retry re-open, OFFS-277). */
+  HQUIC config2 = nullptr;
+  ASSERT_EQ(QUIC_SUCCEEDED(msquic->ConfigurationOpen(registration, &alpn, 1, &settings,
+                                                     sizeof(settings), nullptr, &config2)), TRUE);
+  QUIC_CREDENTIAL_CONFIG cred2 = {};
+  QUIC_CERTIFICATE_FILE file2 = {};
+  file2.CertificateFile = cert_path;
+  file2.PrivateKeyFile = key_path;
+  cred2.Type = (QUIC_CREDENTIAL_TYPE)QUIC_CREDENTIAL_TYPE_CERTIFICATE_FILE;
+  cred2.CertificateFile = &file2;
+  cred2.Flags = QUIC_CREDENTIAL_FLAG_CLIENT
+              | QUIC_CREDENTIAL_FLAG_NO_CERTIFICATE_VALIDATION;
+  QUIC_STATUS second = msquic->ConfigurationLoadCredential(config2, &cred2);
+  EXPECT_EQ(QUIC_SUCCEEDED(second), TRUE)
+      << "second ConfigurationLoadCredential on a shared registration failed with 0x"
+      << std::hex << second << std::dec;
+
+  msquic->ConfigurationClose(config2);
+  msquic->RegistrationClose(registration);
+  unlink(cert_path); unlink(key_path);
+  free(cert_path); free(key_path);
+#endif
+}
 
 TEST(QuicIntegration, QuicListenerStartStop) {
 #ifndef HAS_MSQUIC

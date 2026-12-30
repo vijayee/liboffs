@@ -75,7 +75,11 @@ static void _destroy_stack_drain(relay_client_t* client) {
   platform_mutex_unlock(client->destroy_lock);
   while (node != NULL) {
     relay_client_destroy_node_t* next = node->next;
-    pd_watcher_destroy(node->watcher);
+    if (node->stream != NULL && client->msquic != NULL) {
+      client->msquic->StreamClose((HQUIC)node->stream);
+    } else {
+      pd_watcher_destroy(node->watcher);
+    }
     free(node);
     node = next;
   }
@@ -84,6 +88,26 @@ static void _destroy_stack_drain(relay_client_t* client) {
 static void _destroy_stack_destroy(relay_client_t* client) {
   _destroy_stack_drain(client);
   platform_mutex_destroy(client->destroy_lock);
+}
+
+/* OFFS-254 pattern: StreamClose must not run from an arbitrary actor thread
+ * — defer it to the loop thread, where the drain runs. */
+static void _destroy_stack_push_stream(relay_client_t* client, void* stream) {
+  relay_client_destroy_node_t* node = get_clear_memory(sizeof(relay_client_destroy_node_t));
+  if (node == NULL) {
+    log_error("relay_client: failed to allocate destroy stack node");
+    if (client->msquic != NULL) {
+      client->msquic->StreamClose((HQUIC)stream);
+    }
+    return;
+  }
+  node->watcher = NULL;
+  node->stream = stream;
+  platform_mutex_lock(client->destroy_lock);
+  node->next = client->destroy_head;
+  client->destroy_head = node;
+  platform_mutex_unlock(client->destroy_lock);
+  pd_loop_async_send(client->loop, NULL);
 }
 
 // --- Send helper: frame CBOR data and StreamSend ---
@@ -133,6 +157,11 @@ static void _relay_client_process_message(
       wire_addr_response_t response;
       memset(&response, 0, sizeof(response));
       if (wire_addr_response_decode(cbor, &response) == 0) {
+        /* The struct persists across reconnects: local_endpoint_id still
+           holds the PREVIOUS registration's id when the relay handed us a
+           fresh one. Publish the move so every peer still caching the old
+           id rebinds (the 'dest endpoint X not found' storm heals). */
+        uint32_t previous_endpoint_id = client->local_endpoint_id;
         client->local_endpoint_id = response.endpoint_id;
         client->reflexive_addr = response.reflexive_addr;
         client->reflexive_port = response.reflexive_port;
@@ -142,6 +171,22 @@ static void _relay_client_process_message(
         log_info("relay_client: received ADDR_RESPONSE, endpoint_id=%u, addr=%u:%u, v6_family=%u",
                  response.endpoint_id, response.reflexive_addr, response.reflexive_port,
                  response.reflexive6.family);
+        if (previous_endpoint_id != 0 &&
+            previous_endpoint_id != response.endpoint_id) {
+          wire_relay_rebind_t* rebind = get_clear_memory(sizeof(wire_relay_rebind_t));
+          if (rebind != NULL) {
+            rebind->old_endpoint_id = previous_endpoint_id;
+            rebind->new_endpoint_id = response.endpoint_id;
+            message_t rebind_msg;
+            memset(&rebind_msg, 0, sizeof(rebind_msg));
+            rebind_msg.type = RELAY_CLIENT_REBIND;
+            rebind_msg.payload = rebind;
+            rebind_msg.payload_destroy = (void (*)(void*))wire_relay_rebind_destroy;
+            actor_send(&client->actor, &rebind_msg);
+          } else {
+            log_error("relay_client: failed to allocate REBIND payload");
+          }
+        }
 
         /* Forward the response to the NAT detection actor if active so it can
            compare reflexive addresses from two relays and classify the local
@@ -174,6 +219,8 @@ static void _relay_client_process_message(
       wire_relay_received_t received;
       memset(&received, 0, sizeof(received));
       if (wire_relay_received_decode(cbor, &received) == 0) {
+        log_info("relay_client: received relayed payload (%u B) from endpoint %u",
+                 received.payload_len, received.src_endpoint_id);
         // Create payload and actor_send NETWORK_RELAY_RECEIVED to network
         wire_relay_received_t* payload = get_clear_memory(sizeof(wire_relay_received_t));
         if (payload != NULL) {
@@ -193,6 +240,29 @@ static void _relay_client_process_message(
         }
       } else {
         log_error("relay_client: failed to decode RELAY_RECEIVED");
+      }
+      break;
+    }
+    case WIRE_RELAY_REBIND: {
+      wire_relay_rebind_t rebind;
+      memset(&rebind, 0, sizeof(rebind));
+      if (wire_relay_rebind_decode(cbor, &rebind) == 0) {
+        /* Another peer re-registered: heal our cached endpoint ids. */
+        wire_relay_rebind_t* payload = get_clear_memory(sizeof(wire_relay_rebind_t));
+        if (payload != NULL) {
+          payload->old_endpoint_id = rebind.old_endpoint_id;
+          payload->new_endpoint_id = rebind.new_endpoint_id;
+          message_t msg;
+          memset(&msg, 0, sizeof(msg));
+          msg.type = NETWORK_RELAY_REBIND;
+          msg.payload = payload;
+          msg.payload_destroy = (void (*)(void*))wire_relay_rebind_destroy;
+          actor_send(&client->network->actor, &msg);
+        } else {
+          log_error("relay_client: failed to allocate RELAY_REBIND payload");
+        }
+      } else {
+        log_error("relay_client: failed to decode RELAY_REBIND");
       }
       break;
     }
@@ -347,6 +417,14 @@ static QUIC_STATUS QUIC_API _relay_client_connection_callback(
                event->SHUTDOWN_COMPLETE.HandshakeCompleted,
                event->SHUTDOWN_COMPLETE.PeerAcknowledgedShutdown,
                event->SHUTDOWN_COMPLETE.AppCloseInProgress);
+      /* Stale-guard: a superseded connection's completion (e.g. the one a
+         forced reconnect tore down) must not touch the CURRENT connection's
+         state — the forced teardown can outlive the re-dial. */
+      if (connection != client->connection) {
+        log_info("relay_client: stale shutdown complete (event=%p current=%p) ignored",
+                 (void*)connection, (void*)client->connection);
+        break;
+      }
       ATOMIC_STORE(&client->connected, 0);
 
       // If a retry was scheduled, attempt reconnect. We defer the retry to
@@ -360,20 +438,18 @@ static QUIC_STATUS QUIC_API _relay_client_connection_callback(
           !client->shutdown_pending && ATOMIC_LOAD(&client->running)) {
 
         // Clean up the current QUIC connection resources before retrying.
+        // NOTE: the CONFIGURATION (and the registration it hangs off) is
+        // deliberately KEPT: its credentials were loaded once at connect
+        // (OFFS-277 — a SECOND ConfigurationLoadCredential of the same PEM
+        // can fail with QUIC_STATUS_TLS_ERROR 0x7e at this vintage after a
+        // transport death), and re-dialing only needs ConnectionStart on the
+        // retained configuration. Destroy reclaims both.
         if (client->stream != NULL) {
           client->msquic->StreamClose(client->stream);
           client->stream = NULL;
         }
         client->msquic->ConnectionClose(client->connection);
         client->connection = NULL;
-        if (client->configuration != NULL) {
-          client->msquic->ConfigurationClose(client->configuration);
-          client->configuration = NULL;
-        }
-        if (client->owns_registration && client->registration != NULL) {
-          client->msquic->RegistrationClose(client->registration);
-          client->registration = NULL;
-        }
         if (client->framer != NULL) {
           stream_framer_destroy(client->framer);
           client->framer = NULL;
@@ -692,6 +768,15 @@ int relay_client_connect(relay_client_t* client, const char* host, uint16_t port
 
   QUIC_STATUS status;
 
+  // Retained-credential path (OFFS-277): once a configuration with loaded
+  // credentials exists, reconnects only dial — opening a NEW configuration
+  // and re-loading the same PEM can fail with QUIC_STATUS_TLS_ERROR after a
+  // transport death, which permanently orphaned clients at this vintage.
+  if (client->configuration != NULL) {
+    log_info("relay_client: reconnect dial with retained configuration");
+    goto dial;
+  }
+
   // Use shared registration if provided (avoids UDP socket conflicts when
   // a quic_listener is also active in the same process), otherwise create our own
   if (shared_registration != NULL) {
@@ -720,6 +805,12 @@ int relay_client_connect(relay_client_t* client, const char* host, uint16_t port
   settings.IsSet.IdleTimeoutMs = TRUE;
   settings.KeepAliveIntervalMs = 15000;
   settings.IsSet.KeepAliveIntervalMs = TRUE;
+  /* disconnect timeout: msquic's 16s DEFAULT kills any connection with one
+     unacked ack-eliciting packet (keepalive PINGs!) outstanding past it —
+     the spurious 0x6e CONNECTION_TIMEOUT deaths. Give loss detection room:
+     keepalive PINGs at 15s must survive a burst of packet loss. OFFS-277. */
+  settings.DisconnectTimeoutMs = 120000;
+  settings.IsSet.DisconnectTimeoutMs = TRUE;
 
   if (QUIC_FAILED(status = client->msquic->ConfigurationOpen(
           client->registration,
@@ -836,6 +927,7 @@ int relay_client_connect(relay_client_t* client, const char* host, uint16_t port
     return -1;
   }
 
+dial:
   // Start connection
   if (QUIC_FAILED(status = client->msquic->ConnectionOpen(
           client->registration,
@@ -965,6 +1057,21 @@ static void _relay_client_abortive_shutdown(relay_client_t* client) {
   }
 }
 
+void relay_client_force_reconnect(relay_client_t* client) {
+  if (client == NULL) return;
+  /* Routed through the client's actor: the teardown + re-dial must run on
+     the I/O thread where the pd_loop and msquic callback state are owned
+     (see RELAY_CLIENT_RETRY). */
+  message_t msg;
+  memset(&msg, 0, sizeof(msg));
+  msg.type = RELAY_CLIENT_FORCE_RECONNECT;
+  msg.payload = NULL;
+  msg.payload_destroy = NULL;
+  if (actor_send(&client->actor, &msg) != 0) {
+    log_error("relay_client: force reconnect enqueue failed");
+  }
+}
+
 void relay_client_disconnect(relay_client_t* client) {
   if (client == NULL) return;
   client->shutdown_pending = 1;  // prevent retry during intentional disconnect
@@ -1017,8 +1124,42 @@ void relay_client_dispatch(void* state, message_t* msg) {
       if (!ATOMIC_LOAD(&client->running) || client->shutdown_pending) {
         break;
       }
-      relay_client_connect(client, client->relay_host, client->relay_port,
-                           client->shared_registration);
+      if (relay_client_connect(client, client->relay_host, client->relay_port,
+                               client->shared_registration) != 0) {
+        /* A failed dial used to dead-end the ladder: no transport event
+           fires after a failed ConnectionOpen, so reconnects stopped until
+           process restart. Re-arm with the ladder's next backoff so a
+           relay that comes back late still gets picked up. */
+        if (client->backoff_attempt < RELAY_BACKOFF_MAX_ATTEMPT) {
+          client->backoff_attempt++;
+        }
+        uint32_t failed_shift = client->backoff_attempt > 0
+                                    ? client->backoff_attempt - 1
+                                    : 0;
+        unsigned long failed_delay =
+            (client->backoff_attempt >= RELAY_BACKOFF_MAX_ATTEMPT)
+                ? RELAY_BACKOFF_MAX_MS
+                : (unsigned long)client->retry_delay_ms << failed_shift;
+        if (failed_delay > RELAY_BACKOFF_MAX_MS) {
+          failed_delay = RELAY_BACKOFF_MAX_MS;
+        }
+        relay_retry_payload_t* failed_payload =
+            get_clear_memory(sizeof(relay_retry_payload_t));
+        if (failed_payload != NULL) {
+          failed_payload->delay_ms = failed_delay;
+          message_t failed_msg;
+          memset(&failed_msg, 0, sizeof(failed_msg));
+          failed_msg.type = RELAY_CLIENT_RETRY;
+          failed_msg.payload = failed_payload;
+          failed_msg.payload_destroy = free;
+          if (actor_send(&client->actor, &failed_msg) == 0) {
+            log_info("relay_client: dial failed (attempt %u) — retry in %lums",
+                     client->backoff_attempt, failed_delay);
+          } else {
+            free(failed_payload);
+          }
+        }
+      }
       break;
     }
     case RELAY_CLIENT_SEND: {
@@ -1075,6 +1216,69 @@ void relay_client_dispatch(void* state, message_t* msg) {
       free(cbor_data);
       break;
     }
+    case RELAY_CLIENT_FORCE_RECONNECT: {
+      /* Force hook: raw teardown then a re-dial on the retained
+         configuration — the OFFS-277 reconnect chain. No app-shutdown
+         semantics (app closes suppress the retry ladder): the raw
+         ConnectionClose does not arm it, so we schedule the dial
+         ourselves. The STREAM close is deferred to the destroy stack
+         (OFFS-254 pattern — StreamClose must not run from the actor
+         thread); the re-dial waits one short beat so it happens after
+         the drain. */
+      if (client->stream != NULL) {
+        _destroy_stack_push_stream(client, client->stream);
+        client->stream = NULL;
+      }
+      if (client->connection != NULL) {
+        client->msquic->ConnectionClose(client->connection);
+        client->connection = NULL;
+      }
+      if (client->framer != NULL) {
+        stream_framer_destroy(client->framer);
+        client->framer = NULL;
+      }
+      if (!ATOMIC_LOAD(&client->running) || client->shutdown_pending) {
+        break;
+      }
+      relay_retry_payload_t* force_retry = get_clear_memory(sizeof(relay_retry_payload_t));
+      if (force_retry != NULL) {
+        force_retry->delay_ms = 200;
+        message_t force_msg;
+        memset(&force_msg, 0, sizeof(force_msg));
+        force_msg.type = RELAY_CLIENT_RETRY;
+        force_msg.payload = force_retry;
+        force_msg.payload_destroy = free;
+        actor_send(&client->actor, &force_msg);
+      }
+      break;
+    }
+    case RELAY_CLIENT_REBIND: {
+      wire_relay_rebind_t* rebind = (wire_relay_rebind_t*)msg->payload;
+      if (rebind == NULL) break;
+
+      cbor_item_t* cbor = wire_relay_rebind_encode(rebind);
+      if (cbor == NULL) {
+        log_error("relay_client: failed to encode RELAY_REBIND CBOR");
+        break;
+      }
+
+      size_t cbor_len = 0;
+      unsigned char* cbor_data = NULL;
+      cbor_serialize_alloc(cbor, &cbor_data, &cbor_len);
+      cbor_decref(&cbor);
+
+      if (cbor_data == NULL) {
+        log_error("relay_client: failed to serialize RELAY_REBIND CBOR");
+        break;
+      }
+
+      QUIC_STATUS send_status = _relay_client_send_on_stream(client, cbor_data, cbor_len);
+      if (QUIC_FAILED(send_status)) {
+        log_error("relay_client: failed to send RELAY_REBIND on stream");
+      }
+      free(cbor_data);
+      break;
+    }
     default:
       break;
   }
@@ -1107,6 +1311,10 @@ int relay_client_connect(relay_client_t* client, const char* host, uint16_t port
 }
 
 void relay_client_disconnect(relay_client_t* client) {
+  (void)client;
+}
+
+void relay_client_force_reconnect(relay_client_t* client) {
   (void)client;
 }
 

@@ -90,6 +90,32 @@ uint64_t network_bad_blocks_received_value(void) {
   return metrics_counter_value(&bad_blocks_received_counter);
 }
 
+size_t network_apply_relay_rebind(connection_manager_t* conn_mgr,
+                                  uint32_t old_endpoint_id,
+                                  uint32_t new_endpoint_id) {
+  if (conn_mgr == NULL || old_endpoint_id == 0 || new_endpoint_id == 0) return 0;
+  size_t refreshed = 0;
+  static const char hex_digits[] = "0123456789abcdef";
+  for (size_t index = 0; index < conn_mgr->peer_count; index++) {
+    peer_connection_t* peer = conn_mgr->peers[index];
+    if (peer == NULL || !peer->connected) continue;
+    if (peer->relay_endpoint_id != old_endpoint_id) continue;
+    peer->relay_endpoint_id = new_endpoint_id;
+    char peer_hex[17];
+    for (size_t hex_index = 0; hex_index < 8; hex_index++) {
+      peer_hex[hex_index * 2] =
+          hex_digits[peer->remote_node_id.hash[hex_index] >> 4];
+      peer_hex[hex_index * 2 + 1] =
+          hex_digits[peer->remote_node_id.hash[hex_index] & 0xF];
+    }
+    peer_hex[16] = '\0';
+    log_info("relay rebind: endpoint %u -> %u on peer %s",
+             old_endpoint_id, new_endpoint_id, peer_hex);
+    refreshed++;
+  }
+  return refreshed;
+}
+
 void network_mark_peer_state_dirty(network_t* network) {
   if (network == NULL) return;
   ATOMIC_STORE(&network->peer_state_dirty, 1);
@@ -7634,6 +7660,23 @@ void network_dispatch(void* state, message_t* msg) {
             peer->conn_state == CONN_STATE_RELAY) {
           conn_state_upgrade_to_direct(peer);
         }
+      }
+      break;
+    }
+    case NETWORK_RELAY_REBIND: {
+      /* A peer re-registered on the relay and the move was broadcast.
+         Heal every live relay-verified peer entry still caching the stale
+         dest id — without this, routed sends drop at the relay forever
+         ("dest endpoint X not found"). */
+      wire_relay_rebind_t* rebind_payload = (wire_relay_rebind_t*)msg->payload;
+      if (rebind_payload == NULL) break;
+      size_t healed = network_apply_relay_rebind(&network->conn_mgr,
+                                                 rebind_payload->old_endpoint_id,
+                                                 rebind_payload->new_endpoint_id);
+      if (healed > 0) {
+        log_info("relay rebind: %u -> %u refreshed %zu peer entr%s",
+                 rebind_payload->old_endpoint_id, rebind_payload->new_endpoint_id,
+                 healed, healed == 1 ? "y" : "ies");
       }
       break;
     }

@@ -26,6 +26,8 @@
 
 typedef struct relay_client_destroy_node_t {
   pd_watcher_t* watcher;
+  void* stream;  // non-NULL: close this finished relay stream instead (OFFS-254
+                 // pattern: StreamClose must not run off the I/O loop thread)
   struct relay_client_destroy_node_t* next;
 } relay_client_destroy_node_t;
 
@@ -102,6 +104,14 @@ int relay_client_connect(relay_client_t* client, const char* host, uint16_t port
                           );
 void relay_client_disconnect(relay_client_t* client);
 void relay_client_dispatch(void* state, message_t* msg);
+
+/* Test/liveness hook: tear the current relay connection down WITHOUT a
+ * graceful app shutdown (so the retry ladder is not suppressed) and dial
+ * again on the retained configuration. Routed through the client's actor,
+ * so it is safe to call from any thread. Exercises the OFFS-277 reconnect
+ * chain (re-dial on a loaded configuration, re-registration, WIRE_RELAY_
+ * REBIND publish) deterministically. */
+void relay_client_force_reconnect(relay_client_t* client);
 
 // Message types for relay_client actor
 #define RELAY_CLIENT_ADDR_REQUEST  1

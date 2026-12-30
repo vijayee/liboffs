@@ -1586,6 +1586,79 @@ TEST_F(RpcIntegrationTest, SeekingBlocksRoundTrip) {
 #endif
 }
 
+/* OFFS-277 + relay rebind end-to-end: force one node's relay client through
+ * the reconnect cycle (raw teardown + re-dial on the RETAINED configuration,
+ * re-registration with a new endpoint id, WIRE_RELAY_REBIND publish +
+ * server broadcast/replay, network_apply_relay_rebind cache heal) and prove
+ * the recall RESPONSE leg still arrives on the healed path. */
+TEST_F(RpcIntegrationTest, RecallRoundtripAfterRelayReconnect) {
+#ifndef HAS_MSQUIC
+  GTEST_SKIP() << "msquic not available";
+#else
+  auto mesh = make_full_mesh(2);
+  ASSERT_EQ(mesh.size(), 2u);
+
+  std::string store_resp = send_command(mesh[1].control_fd,
+      std::string(CTRL_STORE_FILE) + " 100000 2 3");
+  ASSERT_NE(store_resp.find(CTRL_RESP_HASH), std::string::npos)
+      << "STORE on node B: " << store_resp;
+
+  std::string block_hash = parse_hash_from_store_response(store_resp);
+  ASSERT_FALSE(block_hash.empty()) << "Failed to parse block hash from: " << store_resp;
+
+  /* Force node A's relay client through a reconnect cycle. */
+  std::string rec_resp = send_command(mesh[0].control_fd, CTRL_RELAY_RECONNECT);
+  EXPECT_NE(rec_resp.find(CTRL_RESP_OK), std::string::npos)
+      << "RELAY_RECONNECT on node A: " << rec_resp;
+
+  /* Wait until A re-registered (a NEW endpoint id from the reconnect). */
+  uint32_t endpoint_before = mesh[0].endpoint_id;
+  ASSERT_NE(endpoint_before, 0u);
+  uint32_t endpoint_after = 0;
+  bool reregistered = false;
+  for (int attempt = 0; attempt < 90; attempt++) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    std::string status = send_command(mesh[0].control_fd, CTRL_STATUS);
+    endpoint_after = parse_endpoint_from_status(status);
+    if (endpoint_after != 0 && endpoint_after != endpoint_before) {
+      reregistered = true;
+      break;
+    }
+  }
+  ASSERT_TRUE(reregistered)
+      << "Node A did not re-register after forced reconnect (endpoint "
+      << endpoint_before << " unchanged); reconnect chain is broken";
+
+  /* Give the rebind broadcast + replay a beat to land. */
+  std::this_thread::sleep_for(std::chrono::seconds(2));
+
+  clear_events(mesh[0].control_fd);
+  clear_events(mesh[1].control_fd);
+
+  std::string recall_resp = send_command(mesh[0].control_fd,
+      std::string(CTRL_RECALL_BLOCK) + " " + block_hash);
+  EXPECT_NE(recall_resp.find(CTRL_RESP_OK), std::string::npos)
+      << "RECALL_BLOCK from node A on healed path: " << recall_resp;
+
+  std::this_thread::sleep_for(std::chrono::seconds(3));
+
+  auto events_b = get_events(mesh[1].control_fd);
+  EXPECT_TRUE(has_event(events_b, MSG_DIRECTION_RECEIVED_VAL, WIRE_RECALL_BLOCK_VAL))
+      << "Node B should have received RECALL_BLOCK on the healed path";
+
+  bool recall_responded = has_event(events_b, MSG_DIRECTION_SENT_VAL, WIRE_RECALL_ACCEPT_VAL) ||
+                          has_event(events_b, MSG_DIRECTION_SENT_VAL, WIRE_RECALL_DECLINE_VAL);
+  EXPECT_TRUE(recall_responded)
+      << "Node B should have sent RECALL_ACCEPT or RECALL_DECLINE on the healed path";
+
+  auto events_a = get_events(mesh[0].control_fd);
+  bool received_recall_response = has_event(events_a, MSG_DIRECTION_RECEIVED_VAL, WIRE_RECALL_ACCEPT_VAL) ||
+                                   has_event(events_a, MSG_DIRECTION_RECEIVED_VAL, WIRE_RECALL_DECLINE_VAL);
+  EXPECT_TRUE(received_recall_response)
+      << "Node A should have received the recall response on the healed path";
+#endif
+}
+
 TEST_F(RpcIntegrationTest, RecallBlockRoundTrip) {
 #ifndef HAS_MSQUIC
   GTEST_SKIP() << "msquic not available";

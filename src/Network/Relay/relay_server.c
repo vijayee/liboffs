@@ -294,6 +294,10 @@ static void _relay_handle_relay_send(
   if (QUIC_FAILED(status)) {
     log_error("relay: failed to send RELAY_RECEIVED to endpoint %u",
               dest_client->endpoint_id);
+  } else {
+    log_info("relay: forwarded payload (%u B) from endpoint %u to %u",
+             relay_send->payload_len, relay_send->src_endpoint_id,
+             dest_client->endpoint_id);
   }
   platform_mutex_unlock(server->clients_lock);
   free(cbor_data);
@@ -334,6 +338,75 @@ static void _relay_process_message(
         free(relay_send.payload);
       } else {
         log_error("relay: failed to decode RELAY_SEND from endpoint %u",
+                  client->endpoint_id);
+      }
+      break;
+    }
+    case WIRE_RELAY_REBIND: {
+      /* A client just re-registered (was forced off its old endpoint id).
+         Broadcast the move to every OTHER active client so their cached
+         per-peer dest ids self-heal ("dest endpoint X not found" storms).
+         The originator already knows its new id — skip it. */
+      wire_relay_rebind_t rebind;
+      memset(&rebind, 0, sizeof(rebind));
+      if (wire_relay_rebind_decode(cbor, &rebind) == 0) {
+        if (rebind.old_endpoint_id != 0 && rebind.new_endpoint_id != 0) {
+          /* Remember the move for later clients (registered after the
+             broadcast missed them) — deduped by old id, bounded. */
+          platform_mutex_lock(server->clients_lock);
+          size_t rebind_slot = server->rebind_count;
+          for (size_t idx = 0; idx < server->rebind_count; idx++) {
+            if (server->rebinds[idx].old_endpoint_id ==
+                rebind.old_endpoint_id) {
+              rebind_slot = idx;
+              break;
+            }
+          }
+          if (rebind_slot == server->rebind_count &&
+              rebind_slot < RELAY_MAX_REBINDS) {
+            server->rebind_count++;
+          }
+          if (rebind_slot < RELAY_MAX_REBINDS) {
+            server->rebinds[rebind_slot].old_endpoint_id =
+                rebind.old_endpoint_id;
+            server->rebinds[rebind_slot].new_endpoint_id =
+                rebind.new_endpoint_id;
+          }
+          platform_mutex_unlock(server->clients_lock);
+        }
+        cbor_item_t* rebind_cbor = wire_relay_rebind_encode(&rebind);
+        if (rebind_cbor != NULL) {
+          unsigned char* rebind_data = NULL;
+          size_t rebind_len = 0;
+          cbor_serialize_alloc(rebind_cbor, &rebind_data, &rebind_len);
+          cbor_decref(&rebind_cbor);
+          if (rebind_data != NULL) {
+            platform_mutex_lock(server->clients_lock);
+            for (size_t index = 0; index < RELAY_MAX_CLIENTS; index++) {
+              relay_client_entry_t* entry = &server->clients[index];
+              if (!entry->active || entry->endpoint_id == client->endpoint_id) {
+                continue;
+              }
+              QUIC_STATUS rebind_status = _relay_send_on_stream(
+                  server, (HQUIC)entry->stream, rebind_data, rebind_len);
+              if (QUIC_FAILED(rebind_status)) {
+                log_error("relay: failed to send RELAY_REBIND to endpoint %u",
+                          entry->endpoint_id);
+              }
+            }
+            platform_mutex_unlock(server->clients_lock);
+            log_info("relay: rebinding endpoint %u -> %u published by endpoint %u",
+                     rebind.old_endpoint_id, rebind.new_endpoint_id,
+                     client->endpoint_id);
+            free(rebind_data);
+          } else {
+            log_error("relay: failed to serialize RELAY_REBIND CBOR");
+          }
+        } else {
+          log_error("relay: failed to encode RELAY_REBIND CBOR");
+        }
+      } else {
+        log_error("relay: failed to decode RELAY_REBIND from endpoint %u",
                   client->endpoint_id);
       }
       break;
@@ -487,6 +560,40 @@ static QUIC_STATUS QUIC_API _relay_connection_callback(
       server->msquic->SetCallbackHandler(
           peer_stream, (void*)_relay_stream_callback, stream_ctx);
       client->stream = (void*)peer_stream;
+
+      /* Replay any rebinds that happened while this client was disconnected
+         or not yet connected (endpoint id moves broadcast to nobody). A
+         fresh client caches other peers' ids from before ITS lifetime —
+         without the replay, its stale dest ids would drop at this relay
+         forever. Endpoint ids are unique per relay session, so a remembered
+         {old -> new} entry is always valid while the session lives. */
+      if (server->rebind_count > 0) {
+        for (size_t rebind_index = 0; rebind_index < server->rebind_count;
+             rebind_index++) {
+          wire_relay_rebind_t replay;
+          memset(&replay, 0, sizeof(replay));
+          replay.old_endpoint_id = server->rebinds[rebind_index].old_endpoint_id;
+          replay.new_endpoint_id = server->rebinds[rebind_index].new_endpoint_id;
+          cbor_item_t* replay_cbor = wire_relay_rebind_encode(&replay);
+          if (replay_cbor == NULL) {
+            continue;
+          }
+          unsigned char* replay_data = NULL;
+          size_t replay_len = 0;
+          cbor_serialize_alloc(replay_cbor, &replay_data, &replay_len);
+          cbor_decref(&replay_cbor);
+          if (replay_data == NULL) {
+            continue;
+          }
+          QUIC_STATUS replay_status = _relay_send_on_stream(
+              server, (HQUIC)client->stream, replay_data, replay_len);
+          (void)replay_status;
+          log_info("relay: replaying rebind %u -> %u to endpoint %u",
+                   replay.old_endpoint_id, replay.new_endpoint_id,
+                   client->endpoint_id);
+          free(replay_data);
+        }
+      }
 
       log_info("relay: client endpoint_id=%u stream started", client->endpoint_id);
       platform_mutex_unlock(server->clients_lock);
@@ -678,6 +785,12 @@ int relay_server_start(relay_server_t* server, const char* host, uint16_t port) 
   settings.IsSet.IdleTimeoutMs = TRUE;
   settings.KeepAliveIntervalMs = 15000;
   settings.IsSet.KeepAliveIntervalMs = TRUE;
+  /* disconnect timeout: msquic's 16s DEFAULT kills any connection with one
+     unacked ack-eliciting packet (keepalive PINGs!) outstanding past it —
+     the spurious 0x6e CONNECTION_TIMEOUT deaths. Give loss detection room:
+     keepalive PINGs at 15s must survive a burst of packet loss. OFFS-277. */
+  settings.DisconnectTimeoutMs = 120000;
+  settings.IsSet.DisconnectTimeoutMs = TRUE;
 
   if (QUIC_FAILED(status = server->msquic->ConfigurationOpen(
           server->registration,

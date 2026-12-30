@@ -40,6 +40,7 @@
 #define WIRE_RELAY_CHALLENGE     34
 #define WIRE_RELAY_CHALLENGE_RESPONSE 35
 #define WIRE_RELAY_PUNCH         36
+#define WIRE_RELAY_REBIND        37
 
 /* Address-family tags for the optional appended address field on wire
    messages. NONE means the sender advertised no v6-aware address; decoders
@@ -326,6 +327,16 @@ typedef struct wire_relay_received_t {
   size_t payload_len;
 } wire_relay_received_t;
 
+// --- RelayRebind ---
+// Published by a relay client whose re-registration moved its endpoint id
+// (old endpoint id -> new); the relay broadcasts it to every other client
+// so cached per-peer dest endpoint ids heal across re-registrations.
+
+typedef struct wire_relay_rebind_t {
+  uint32_t old_endpoint_id;
+  uint32_t new_endpoint_id;
+} wire_relay_rebind_t;
+
 // --- RelayChallenge / RelayChallengeResponse ---
 // Inner wire messages for the relay signed-nonce challenge (audit #8 relay).
 // The challenge carries a fresh nonce + the challenger's relay endpoint id
@@ -516,6 +527,7 @@ cbor_item_t* wire_rate_limited_encode(const wire_rate_limited_t* msg);
 cbor_item_t* wire_salutation_encode(const wire_salutation_t* msg);
 cbor_item_t* wire_relay_send_encode(const wire_relay_send_t* msg);
 cbor_item_t* wire_relay_received_encode(const wire_relay_received_t* msg);
+cbor_item_t* wire_relay_rebind_encode(const wire_relay_rebind_t* msg);
 cbor_item_t* wire_relay_challenge_encode(const wire_relay_challenge_t* msg);
 cbor_item_t* wire_relay_challenge_response_encode(const wire_relay_challenge_response_t* msg);
 cbor_item_t* wire_relay_punch_encode(const wire_relay_punch_t* msg);
@@ -552,6 +564,7 @@ int wire_rate_limited_decode(cbor_item_t* item, wire_rate_limited_t* msg);
 int wire_salutation_decode(cbor_item_t* item, wire_salutation_t* msg);
 int wire_relay_send_decode(cbor_item_t* item, wire_relay_send_t* msg);
 int wire_relay_received_decode(cbor_item_t* item, wire_relay_received_t* msg);
+int wire_relay_rebind_decode(cbor_item_t* item, wire_relay_rebind_t* msg);
 int wire_relay_challenge_decode(cbor_item_t* item, wire_relay_challenge_t* msg);
 int wire_relay_challenge_response_decode(cbor_item_t* item, wire_relay_challenge_response_t* msg);
 int wire_relay_punch_decode(cbor_item_t* item, wire_relay_punch_t* msg);
@@ -590,6 +603,7 @@ void wire_relay_send_destroy(wire_relay_send_t* msg);
 void wire_salutation_destroy(wire_salutation_t* msg);
 // Frees payload and the struct itself
 void wire_relay_received_destroy(wire_relay_received_t* msg);
+void wire_relay_rebind_destroy(wire_relay_rebind_t* msg);
 // Frees public_key + signature and the struct itself
 void wire_relay_challenge_response_destroy(wire_relay_challenge_response_t* msg);
 // No nested allocations; frees the struct itself

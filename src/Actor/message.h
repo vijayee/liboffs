@@ -185,7 +185,20 @@ NETWORK_RESPIRATION_SEEK_TICK,
   QUIC_LISTENER_SEND_SALUTATION,
   RELAY_CLIENT_SEND,
   RELAY_CLIENT_ADDR_REQUEST,
+  /* Relay client: publish our own re-registration (old endpoint id -> new)
+     to the relay server so it broadcasts WIRE_RELAY_REBIND to every other
+     client. Payload: wire_relay_rebind_t. */
+  RELAY_CLIENT_REBIND,
+  /* Relay client (test/liveness hook): force a reconnect cycle — close the
+     current connection without app-shutdown semantics, then re-dial on the
+     retained configuration (OFFS-277 chain). Payload: NULL. */
+  RELAY_CLIENT_FORCE_RECONNECT,
   NETWORK_RELAY_RECEIVED,
+  /* Network: a peer re-registered on the relay — its relay endpoint id
+     moved from old to new. Heals the cached per-peer dest ids
+     (relay_endpoint_id) poisoned by the re-registration ("dest endpoint X
+     not found" storms). Payload: wire_relay_rebind_t. */
+  NETWORK_RELAY_REBIND,
   /* NAT detection: a relay client received an ADDR_RESPONSE. Forwarded to
      nat_detect so it can compare reflexive addresses from two relays and
      classify the local NAT type. See audit #18. */

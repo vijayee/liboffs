@@ -317,6 +317,18 @@ int network_apply_rate_configs(network_t* network,
    authority_save_peers in offs_node_stop Phase 8. */
 void network_mark_peer_state_dirty(network_t* network);
 
+/* Relay endpoint rebind (OFFS staleness fix): a peer re-registered on the
+   relay and the move was broadcast (WIRE_RELAY_REBIND). Rebind every LIVE
+   relay-verified peer entry that still caches `old_endpoint_id` to
+   `new_endpoint_id`. Ghost / never-contacted entries keep their stale id —
+   endpoint ids are unique per relay session, so binding them to the new id
+   would misroute traffic. Returns the number of entries refreshed.
+   Endpoint ids are the only argument — callable on a bare conn_mgr for
+   tests. */
+size_t network_apply_relay_rebind(connection_manager_t* conn_mgr,
+                                  uint32_t old_endpoint_id,
+                                  uint32_t new_endpoint_id);
+
 /* --- ClientAPI peer surface: bounded synchronous round-trips to the
    network actor ---
 
