@@ -36,7 +36,7 @@ module. Render live in `/health`, full detail under `?churn=1`.
 2. **Recent-lookups ring** — 64 records, network-actor-owned: origin id
    (16-hex), block hash prefix (8-hex), start time, hops forwarded, dup
    arrivals seen on this node, reply bytes, termination reason enum
-   (FOUND / NOT_FOUND / TTL / DEADLINE / CANCELLED-SUPERSDED).
+   (FOUND / NOT_FOUND / TTL / DEADLINE / CANCELLED-SUPERSEDED).
 
 No new locks. No queue growth. Ring overwrite is silent (oldest record).
 
