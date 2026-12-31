@@ -138,6 +138,8 @@ TEST(HealthHandler, CollectTopologyMetrics) {
   metrics->total_rpc_calls[0] = 42;
   metrics->churn.stats.find_requested = 5;
   metrics->churn.stats.bg_rx_bytes = 700;
+  metrics->churn.stats.store_ops_started = 4;
+  metrics->churn.stats.store_ops_zero_acks = 2;
 
   health_context_t ctx;
   memset(&ctx, 0, sizeof(ctx));
@@ -152,6 +154,8 @@ TEST(HealthHandler, CollectTopologyMetrics) {
   EXPECT_EQ(data.total_rpc_calls[0], 42u);
   ASSERT_EQ(data.churn.find_requested, 5u);
   ASSERT_EQ(data.churn.bg_rx_bytes, 700u);
+  ASSERT_EQ(data.churn.store_ops_started, 4u);
+  ASSERT_EQ(data.churn.store_ops_zero_acks, 2u);
   ASSERT_EQ(data.has_churn, 1u);
 
   network_destroy(network);
@@ -237,7 +241,20 @@ TEST(HealthHandler, ToJsonIncludesChurnBlock) {
   data.churn.find_requested = 3;
   data.churn.duplicate_query_arrivals = 2;
   data.churn.bg_rx_bytes = 1234;
+  data.churn.store_ops_started = 4;
+  data.churn.store_ops_zero_acks = 2;
   data.churn_ring_count = 1;
+  data.store_ring_count = 1;
+  data.store_ring[0].message_id = 0x22;
+  memset(data.store_ring[0].hash_prefix, 0xCC, 8);
+  data.store_ring[0].replicas_needed = 3;
+  data.store_ring[0].hops_sent = 2;
+  data.store_ring[0].accepted_count = 2;
+  data.store_ring[0].decline_count = 1;
+  data.store_ring[0].replicas_remaining = 0;
+  data.store_ring[0].start_time_ms = 1111;
+  data.store_ring[0].finalize_time_ms = 2222;
+  data.store_ring[0].reason = CHURN_STORE_COMPLETED;
   node_id_t origin;
   memset(&origin, 0xA0, sizeof(origin));
   data.churn_ring[0].origin_id = origin;
@@ -266,7 +283,22 @@ TEST(HealthHandler, ToJsonIncludesChurnBlock) {
   EXPECT_NE(text.find("\"hops_forwarded\":2"), std::string::npos);
   EXPECT_NE(text.find("\"start_time_ms\":5678"), std::string::npos);
 
-  /* Without the flag the lookups array is absent, counters present. */
+  /* Store lifecycle: counter keys plus the store record render. */
+  EXPECT_NE(text.find("\"store_ops_started\":4"), std::string::npos);
+  EXPECT_NE(text.find("\"store_ops_zero_acks\":2"), std::string::npos);
+  EXPECT_NE(text.find("\"store_ops\""), std::string::npos);
+  EXPECT_GT(text.find("\"store_ops\""), text.find("\"lookups\""));
+  EXPECT_NE(text.find("\"message_id\":\"00000022\""), std::string::npos);
+  EXPECT_NE(text.find("\"hash\":\"cccccccc\""), std::string::npos);
+  EXPECT_NE(text.find("\"replicas_needed\":3"), std::string::npos);
+  EXPECT_NE(text.find("\"hops_sent\":2"), std::string::npos);
+  EXPECT_NE(text.find("\"accepted_count\":2"), std::string::npos);
+  EXPECT_NE(text.find("\"decline_count\":1"), std::string::npos);
+  EXPECT_NE(text.find("\"replicas_remaining\":0"), std::string::npos);
+  EXPECT_NE(text.find("\"finalize_time_ms\":2222"), std::string::npos);
+  EXPECT_NE(text.find("\"reason\":\"COMPLETED\""), std::string::npos);
+
+  /* Without the flag the record arrays are absent, counters present. */
   cJSON* no_ring = health_data_to_json_ex(&data, 0);
   ASSERT_NE(no_ring, nullptr);
   printed = cJSON_PrintUnformatted(no_ring);
@@ -274,7 +306,9 @@ TEST(HealthHandler, ToJsonIncludesChurnBlock) {
   free(printed);
   cJSON_Delete(no_ring);
   EXPECT_NE(no_ring_text.find("\"find_requested\":3"), std::string::npos);
+  EXPECT_NE(no_ring_text.find("\"store_ops_started\":4"), std::string::npos);
   EXPECT_EQ(no_ring_text.find("\"lookups\""), std::string::npos);
+  EXPECT_EQ(no_ring_text.find("\"store_ops\""), std::string::npos);
 }
 
 TEST(HealthHandler, ToJsonSkipsZeroRpcCalls) {

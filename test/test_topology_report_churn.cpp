@@ -31,6 +31,8 @@ TEST(TopologyReport, ChurnCountersRoundTrip) {
   source->churn.stats.block_reply_bytes = 600;
   source->churn.stats.store_requests = 8;
   source->churn.stats.store_acks = 9;
+  source->churn.stats.store_ops_started = 21;
+  source->churn.stats.store_ops_zero_acks = 6;
   source->churn.stats.seeks_sent = 10;
   source->churn.stats.seek_offers_rx = 12;
   source->churn.stats.rank_sends = 14;
@@ -64,6 +66,8 @@ TEST(TopologyReport, ChurnCountersRoundTrip) {
   EXPECT_EQ(decoded.churn.stats.block_reply_bytes, 600u);
   EXPECT_EQ(decoded.churn.stats.store_requests, 8u);
   EXPECT_EQ(decoded.churn.stats.store_acks, 9u);
+  EXPECT_EQ(decoded.churn.stats.store_ops_started, 21u);
+  EXPECT_EQ(decoded.churn.stats.store_ops_zero_acks, 6u);
   EXPECT_EQ(decoded.churn.stats.seeks_sent, 10u);
   EXPECT_EQ(decoded.churn.stats.seek_offers_rx, 12u);
   EXPECT_EQ(decoded.churn.stats.rank_sends, 14u);
