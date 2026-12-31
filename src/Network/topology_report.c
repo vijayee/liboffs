@@ -257,6 +257,10 @@ static void _decode_churn_map(cbor_item_t* value,
   size_t churn_map_size = cbor_map_size(value);
   struct cbor_pair* churn_pairs = cbor_map_handle(value);
   for (size_t churn_index = 0; churn_index < churn_map_size; churn_index++) {
+    if (!cbor_isa_string(churn_pairs[churn_index].key)) {
+      /* Non-string key on untrusted wire data — skip before handle/length. */
+      continue;
+    }
     const char* churn_key =
       (const char*)cbor_string_handle(churn_pairs[churn_index].key);
     size_t churn_key_len = cbor_string_length(churn_pairs[churn_index].key);

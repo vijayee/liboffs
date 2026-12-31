@@ -12,11 +12,11 @@ extern "C" {
 namespace {
 
 /* The decoder takes a caller-zeroed metrics struct and hands back
-   ownership of its peer/ring arrays (same contract the offs-metrics
-   server uses), so each test frees those arrays after asserting. */
+   ownership of its decoded peer snapshots (same contract the offs-metrics
+   server uses; ring entries are never decoded), so each test frees what
+   was decoded after asserting. */
 void discard_decoded_arrays(topology_metrics_t* metrics) {
   free(metrics->peer_snapshots);
-  free(metrics->ring_entries);
 }
 
 TEST(TopologyReport, ChurnCountersRoundTrip) {
