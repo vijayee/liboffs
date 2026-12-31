@@ -73,9 +73,13 @@ int conn_state_send(network_t* network, peer_connection_t* peer,
       }
       if (network->topology_metrics != NULL) {
         /* Phase 0 churn: single tx observation point — every peer wire send
-           goes through conn_state_send. Coverage holds only while every
-           send path routes through here. Salutation stays uncounted
-           (control/auth traffic). */
+           goes through conn_state_send. Exceptions: WIRE_RELAY_* control
+           traffic (challenge/punch/challenge-response) and
+           network_send_rate_limited's relay branch bypass it, plus the
+           dead quic_peer_send_path/quic_peer_broadcast helpers — revive
+           through this chokepoint or extend churn_tx first. Salutation
+           stays uncounted (control/auth); bytes are counted on the wire
+           attempt, not delivery. */
         topology_metrics_churn_tx(network->topology_metrics, conn_wire_type,
                                   wire_bytes);
       }

@@ -341,7 +341,6 @@ int quic_peer_send_data(network_t* network, peer_connection_t* peer,
   (void)network;
   (void)peer;
   (void)cbor_msg;
-  (void)out_wire_bytes;
   log_error("quic_peer_send_data: no QUIC support (HAS_MSQUIC not defined)");
   return -1;
 #endif
