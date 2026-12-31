@@ -141,6 +141,10 @@ health_data_t health_data_collect(const health_context_t* ctx) {
              sizeof(data.effective_rate));
       memcpy(data.total_rpc_calls, snap.total_rpc_calls,
              sizeof(data.total_rpc_calls));
+      data.has_churn = 1;
+      data.churn = snap.churn;
+      data.churn_ring_count = snap.churn_ring_count;
+      memcpy(data.churn_ring, snap.churn_ring, sizeof(data.churn_ring));
     }
   }
 
@@ -157,7 +161,29 @@ health_data_t health_data_collect(const health_context_t* ctx) {
   return data;
 }
 
-cJSON* health_data_to_json(const health_data_t* data) {
+/* hex-prefix render: 2*byte_count lowcase hex chars + NUL into out
+   (out must be sized 2*byte_count + 1). */
+static void _health_hex_prefix(const uint8_t* bytes, int byte_count, char* out) {
+  static const char hex_digits[] = "0123456789abcdef";
+  for (int byte_index = 0; byte_index < byte_count; byte_index++) {
+    out[2 * byte_index] = hex_digits[bytes[byte_index] >> 4];
+    out[2 * byte_index + 1] = hex_digits[bytes[byte_index] & 0x0F];
+  }
+  out[2 * byte_count] = '\0';
+}
+
+/* Phase 0 churn reason labels (index clamps out-of-range values to OPEN). */
+static const char* churn_reason_names[] = {
+  "OPEN",
+  "FOUND",
+  "NOT_FOUND",
+  "TTL",
+  "DEADLINE",
+  "CANCELLED"
+};
+
+cJSON* health_data_to_json_ex(const health_data_t* data,
+                              uint8_t include_churn_ring) {
   cJSON* root = cJSON_CreateObject();
 
   cJSON_AddStringToObject(root, "status", data->status);
@@ -205,5 +231,74 @@ cJSON* health_data_to_json(const health_data_t* data) {
   }
   cJSON_AddItemToObject(root, "rpc_calls", rpc_calls);
 
+  /* Phase 0 churn counters (always, when the round-trip delivered them) */
+  if (data->has_churn) {
+    const churn_metrics_stats_t* churn = &data->churn;
+    cJSON* churn_json = cJSON_CreateObject();
+    cJSON_AddNumberToObject(churn_json, "find_requested",
+                            (double)churn->find_requested);
+    cJSON_AddNumberToObject(churn_json, "find_hops_forwarded",
+                            (double)churn->find_hops_forwarded);
+    cJSON_AddNumberToObject(churn_json, "duplicate_query_arrivals",
+                            (double)churn->duplicate_query_arrivals);
+    cJSON_AddNumberToObject(churn_json, "not_found_notifies",
+                            (double)churn->not_found_notifies);
+    cJSON_AddNumberToObject(churn_json, "ttl_expiries",
+                            (double)churn->ttl_expiries);
+    cJSON_AddNumberToObject(churn_json, "block_reply_events",
+                            (double)churn->block_reply_events);
+    cJSON_AddNumberToObject(churn_json, "block_reply_bytes",
+                            (double)churn->block_reply_bytes);
+    cJSON_AddNumberToObject(churn_json, "store_requests",
+                            (double)churn->store_requests);
+    cJSON_AddNumberToObject(churn_json, "store_acks", (double)churn->store_acks);
+    cJSON_AddNumberToObject(churn_json, "seeks_sent", (double)churn->seeks_sent);
+    cJSON_AddNumberToObject(churn_json, "seek_offers_rx",
+                            (double)churn->seek_offers_rx);
+    cJSON_AddNumberToObject(churn_json, "rank_sends", (double)churn->rank_sends);
+    cJSON_AddNumberToObject(churn_json, "ping_block_rx",
+                            (double)churn->ping_block_rx);
+    cJSON_AddNumberToObject(churn_json, "closest_nodes_rx",
+                            (double)churn->closest_nodes_rx);
+    cJSON_AddNumberToObject(churn_json, "bg_rx_bytes", (double)churn->bg_rx_bytes);
+    cJSON_AddNumberToObject(churn_json, "bg_tx_bytes", (double)churn->bg_tx_bytes);
+    cJSON_AddNumberToObject(churn_json, "dup_lru_count",
+                            (double)churn->dup_lru_count);
+    cJSON_AddItemToObject(root, "churn", churn_json);
+
+    if (include_churn_ring) {
+      cJSON* lookups = cJSON_CreateArray();
+      for (size_t record_index = 0; record_index < data->churn_ring_count;
+           record_index++) {
+        const churn_lookup_record_t* record = &data->churn_ring[record_index];
+        cJSON* entry = cJSON_CreateObject();
+        char origin_hex[2 * 8 + 1];
+        char hash_hex[2 * 4 + 1];
+        _health_hex_prefix(record->origin_id.hash, 8, origin_hex);
+        _health_hex_prefix(record->hash_prefix, 4, hash_hex);
+        cJSON_AddStringToObject(entry, "origin", origin_hex);
+        cJSON_AddStringToObject(entry, "hash", hash_hex);
+        cJSON_AddNumberToObject(entry, "start_time_ms",
+                                (double)record->start_time_ms);
+        cJSON_AddNumberToObject(entry, "hops_forwarded",
+                                (double)record->hops_forwarded);
+        cJSON_AddNumberToObject(entry, "dup_arrivals",
+                                (double)record->dup_arrivals);
+        cJSON_AddNumberToObject(entry, "reply_bytes",
+                                (double)record->reply_bytes);
+        size_t reason_index = record->reason <= CHURN_LOOKUP_CANCELLED
+                                  ? (size_t)record->reason : 0;
+        cJSON_AddStringToObject(entry, "reason",
+                                churn_reason_names[reason_index]);
+        cJSON_AddItemToArray(lookups, entry);
+      }
+      cJSON_AddItemToObject(root, "lookups", lookups);
+    }
+  }
+
   return root;
+}
+
+cJSON* health_data_to_json(const health_data_t* data) {
+  return health_data_to_json_ex(data, 0);
 }

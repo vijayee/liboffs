@@ -10,6 +10,30 @@
 #include <string.h>
 #include <http_parser.h>
 
+/* True when the request's query string enables the given parameter: either a
+   bare token ("?churn") or "churn=1". Any other value ("?churn=0") is treated
+   as NOT enabled. Parameters are '&'-separated. Mirrors block_routes.c's
+   _query_has_param. */
+static int _query_has_param(const char* query_string, const char* name) {
+  if (query_string == NULL) return 0;
+  size_t name_len = strlen(name);
+  const char* cursor = query_string;
+  while (*cursor != '\0') {
+    const char* separator = strchr(cursor, '&');
+    size_t token_len = separator != NULL ? (size_t)(separator - cursor) : strlen(cursor);
+    if (token_len == name_len && strncmp(cursor, name, name_len) == 0) {
+      return 1;
+    }
+    if (token_len > name_len && strncmp(cursor, name, name_len) == 0 &&
+        cursor[name_len] == '=') {
+      return token_len == name_len + 2 && cursor[name_len + 1] == '1';
+    }
+    if (separator == NULL) break;
+    cursor = separator + 1;
+  }
+  return 0;
+}
+
 static int _health_middleware(http_request_t* request, http_response_t* response,
                               void* user_data) {
   if (request->method != HTTP_GET || strcmp(request->path, "/health") != 0) {
@@ -19,7 +43,8 @@ static int _health_middleware(http_request_t* request, http_response_t* response
   const health_context_t* ctx = (const health_context_t*)user_data;
   health_data_t data = health_data_collect(ctx);
 
-  cJSON* json = health_data_to_json(&data);
+  uint8_t include_churn_ring = _query_has_param(request->query_string, "churn") ? 1 : 0;
+  cJSON* json = health_data_to_json_ex(&data, include_churn_ring);
   metrics_registry_to_json(json);
   char* json_str = cJSON_Print(json);
   cJSON_Delete(json);

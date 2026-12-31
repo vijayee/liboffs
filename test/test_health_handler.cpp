@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <cstring>
 #include <cstdlib>
+#include <string>
 extern "C" {
 #include "../src/ClientAPI/health_handler.h"
 #include "../src/BlockCache/block_cache.h"
@@ -135,6 +136,8 @@ TEST(HealthHandler, CollectTopologyMetrics) {
   metrics->total_rate_limit_accepted[0] = 100;
   metrics->total_rate_limit_rejected[0] = 5;
   metrics->total_rpc_calls[0] = 42;
+  metrics->churn.stats.find_requested = 5;
+  metrics->churn.stats.bg_rx_bytes = 700;
 
   health_context_t ctx;
   memset(&ctx, 0, sizeof(ctx));
@@ -147,6 +150,9 @@ TEST(HealthHandler, CollectTopologyMetrics) {
   EXPECT_EQ(data.rate_limit_accepted[0], 100u);
   EXPECT_EQ(data.rate_limit_rejected[0], 5u);
   EXPECT_EQ(data.total_rpc_calls[0], 42u);
+  ASSERT_EQ(data.churn.find_requested, 5u);
+  ASSERT_EQ(data.churn.bg_rx_bytes, 700u);
+  ASSERT_EQ(data.has_churn, 1u);
 
   network_destroy(network);
   block_cache_destroy(bc);
@@ -222,6 +228,51 @@ TEST(HealthHandler, ToJsonIncludesRpcCalls) {
   EXPECT_NE(strstr(json_str, "\"name\":\"ping\""), nullptr);
   EXPECT_NE(strstr(json_str, "\"count\":99"), nullptr);
   free(json_str);
+}
+
+TEST(HealthHandler, ToJsonIncludesChurnBlock) {
+  health_data_t data;
+  memset(&data, 0, sizeof(data));
+  data.has_churn = 1;
+  data.churn.find_requested = 3;
+  data.churn.duplicate_query_arrivals = 2;
+  data.churn.bg_rx_bytes = 1234;
+  data.churn_ring_count = 1;
+  node_id_t origin;
+  memset(&origin, 0xA0, sizeof(origin));
+  data.churn_ring[0].origin_id = origin;
+  memset(data.churn_ring[0].hash_prefix, 0xBB, 8);
+  data.churn_ring[0].message_id = 11;
+  data.churn_ring[0].start_time_ms = 5678;
+  data.churn_ring[0].hops_forwarded = 2;
+  data.churn_ring[0].dup_arrivals = 1;
+  data.churn_ring[0].reply_bytes = 4321;
+  data.churn_ring[0].reason = CHURN_LOOKUP_FOUND;
+
+  cJSON* json = health_data_to_json_ex(&data, 1);
+  ASSERT_NE(json, nullptr);
+  char* printed = cJSON_PrintUnformatted(json);
+  std::string text = (printed != nullptr) ? printed : "";
+  free(printed);
+  cJSON_Delete(json);
+
+  EXPECT_NE(text.find("\"find_requested\":3"), std::string::npos);
+  EXPECT_NE(text.find("\"lookups\""), std::string::npos);
+  EXPECT_NE(text.find("\"origin\":\"a0a0a0a0a0a0a0a0\""), std::string::npos);
+  EXPECT_NE(text.find("\"hash\":\"bbbbbbbb\""), std::string::npos);
+  EXPECT_NE(text.find("\"reason\":\"FOUND\""), std::string::npos);
+  EXPECT_NE(text.find("\"hops_forwarded\":2"), std::string::npos);
+  EXPECT_NE(text.find("\"start_time_ms\":5678"), std::string::npos);
+
+  /* Without the flag the lookups array is absent, counters present. */
+  cJSON* no_ring = health_data_to_json_ex(&data, 0);
+  ASSERT_NE(no_ring, nullptr);
+  printed = cJSON_PrintUnformatted(no_ring);
+  std::string no_ring_text = (printed != nullptr) ? printed : "";
+  free(printed);
+  cJSON_Delete(no_ring);
+  EXPECT_NE(no_ring_text.find("\"find_requested\":3"), std::string::npos);
+  EXPECT_EQ(no_ring_text.find("\"lookups\""), std::string::npos);
 }
 
 TEST(HealthHandler, ToJsonSkipsZeroRpcCalls) {

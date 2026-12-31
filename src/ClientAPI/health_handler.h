@@ -38,9 +38,18 @@ typedef struct health_data_t {
   float       avg_rate_limit_tokens[RPC_TYPE_COUNT];
   float       effective_rate[RPC_TYPE_COUNT];
   uint64_t    total_rpc_calls[PEER_RPC_TYPE_COUNT];
+  /* Phase 0 churn (populated on round-trip success) */
+  uint8_t     has_churn;
+  churn_metrics_stats_t churn;
+  size_t      churn_ring_count;
+  churn_lookup_record_t churn_ring[CHURN_LOOKUP_RING_CAPACITY];
 } health_data_t;
 
 health_data_t health_data_collect(const health_context_t* ctx);
 cJSON* health_data_to_json(const health_data_t* data);
+/* Extended render: when include_churn_ring is set the churn counters block
+   additionally carries the recent-lookups dump ("lookups" array). */
+cJSON* health_data_to_json_ex(const health_data_t* data,
+                              uint8_t include_churn_ring);
 
 #endif
