@@ -292,7 +292,7 @@ cJSON* health_data_to_json_ex(const health_data_t* data,
                                 churn_reason_names[reason_index]);
         cJSON_AddItemToArray(lookups, entry);
       }
-      cJSON_AddItemToObject(root, "lookups", lookups);
+      cJSON_AddItemToObject(churn_json, "lookups", lookups);
     }
   }
 
