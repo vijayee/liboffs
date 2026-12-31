@@ -6,6 +6,7 @@
 #include "../Network/network.h"
 #include "../Platform/platform_time.h"
 #include <cJSON.h>
+#include <stdio.h>
 #include <string.h>
 #include <time.h>
 
@@ -148,6 +149,11 @@ health_data_t health_data_collect(const health_context_t* ctx) {
         memcpy(data.churn_ring, snap.churn_ring,
                data.churn_ring_count * sizeof(data.churn_ring[0]));
       }
+      data.store_ring_count = snap.store_ring_count;
+      if (data.store_ring_count > 0) {
+        memcpy(data.store_ring, snap.store_ring,
+               data.store_ring_count * sizeof(data.store_ring[0]));
+      }
     }
   }
 
@@ -183,6 +189,16 @@ static const char* churn_reason_names[] = {
   "TTL",
   "DEADLINE",
   "CANCELLED"
+};
+
+/* Phase 0 store-lifecycle reason labels (index clamps out-of-range
+   values to OPEN). */
+static const char* churn_store_reason_names[] = {
+  "OPEN",
+  "COMPLETED",
+  "TIMEOUT",
+  "NO_HOPS",
+  "ABORTED"
 };
 
 cJSON* health_data_to_json_ex(const health_data_t* data,
@@ -255,6 +271,10 @@ cJSON* health_data_to_json_ex(const health_data_t* data,
     cJSON_AddNumberToObject(churn_json, "store_requests",
                             (double)churn->store_requests);
     cJSON_AddNumberToObject(churn_json, "store_acks", (double)churn->store_acks);
+    cJSON_AddNumberToObject(churn_json, "store_ops_started",
+                            (double)churn->store_ops_started);
+    cJSON_AddNumberToObject(churn_json, "store_ops_zero_acks",
+                            (double)churn->store_ops_zero_acks);
     cJSON_AddNumberToObject(churn_json, "seeks_sent", (double)churn->seeks_sent);
     cJSON_AddNumberToObject(churn_json, "seek_offers_rx",
                             (double)churn->seek_offers_rx);
@@ -298,6 +318,46 @@ cJSON* health_data_to_json_ex(const health_data_t* data,
         cJSON_AddItemToArray(lookups, entry);
       }
       cJSON_AddItemToObject(churn_json, "lookups", lookups);
+    }
+
+    if (include_churn_ring) {
+      cJSON* stores = cJSON_CreateArray();
+      for (size_t record_index = 0; record_index < data->store_ring_count;
+           record_index++) {
+        const churn_store_record_t* record = &data->store_ring[record_index];
+        cJSON* entry = cJSON_CreateObject();
+        /* message_id as hex in %llX nibble order — the same form the
+           CTRL_CHURN dump prints — zero-padded to 8 chars; ids above
+           2^32-1 render wider instead of truncating. */
+        char message_id_hex[17];
+        snprintf(message_id_hex, sizeof(message_id_hex), "%08llX",
+                 (unsigned long long)record->message_id);
+        char hash_hex[2 * 4 + 1];
+        /* Spec: 8-hex block-hash prefix (4 bytes), same as the lookup
+           records. */
+        _health_hex_prefix(record->hash_prefix, 4, hash_hex);
+        cJSON_AddStringToObject(entry, "message_id", message_id_hex);
+        cJSON_AddStringToObject(entry, "hash", hash_hex);
+        cJSON_AddNumberToObject(entry, "start_time_ms",
+                                (double)record->start_time_ms);
+        cJSON_AddNumberToObject(entry, "finalize_time_ms",
+                                (double)record->finalize_time_ms);
+        cJSON_AddNumberToObject(entry, "replicas_needed",
+                                (double)record->replicas_needed);
+        cJSON_AddNumberToObject(entry, "hops_sent", (double)record->hops_sent);
+        cJSON_AddNumberToObject(entry, "accepted_count",
+                                (double)record->accepted_count);
+        cJSON_AddNumberToObject(entry, "decline_count",
+                                (double)record->decline_count);
+        cJSON_AddNumberToObject(entry, "replicas_remaining",
+                                (double)record->replicas_remaining);
+        size_t reason_index = record->reason <= CHURN_STORE_ABORTED_NO_DATA
+                                  ? (size_t)record->reason : 0;
+        cJSON_AddStringToObject(entry, "reason",
+                                churn_store_reason_names[reason_index]);
+        cJSON_AddItemToArray(stores, entry);
+      }
+      cJSON_AddItemToObject(churn_json, "store_ops", stores);
     }
   }
 

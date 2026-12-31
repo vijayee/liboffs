@@ -395,6 +395,10 @@ typedef struct network_metrics_snapshot_t {
   churn_metrics_stats_t churn;
   churn_lookup_record_t churn_ring[CHURN_LOOKUP_RING_CAPACITY];
   size_t churn_ring_count;
+  /* Recent store-origin records (chronological: index 0 = oldest), the
+     same fold as churn_ring. */
+  churn_store_record_t store_ring[CHURN_STORE_RING_CAPACITY];
+  size_t store_ring_count;
 } network_metrics_snapshot_t;
 
 int network_metrics_snapshot_request(network_t* network, uint32_t timeout_ms,

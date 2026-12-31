@@ -121,14 +121,20 @@ struct ChurnCounters {
   uint64_t block_reply_events = 0;
   uint64_t bg_rx_bytes = 0;
   uint64_t bg_tx_bytes = 0;
+  uint64_t store_ops_started = 0;
+  uint64_t store_ops_zero_acks = 0;
   std::vector<std::string> records;
+  /* Store-lifecycle records (6 colon-separated fields). */
+  std::vector<std::string> store_records;
 };
 
 namespace {
 
 /* Parse the CHURN_RESP line emitted by handle_churn_cmd.
-   Format: CHURN_RESP <10 pipe-separated counters>|<msg_id_hex>:<reason_char>:
-   <hops>:<dups>;... — the record list rides after the final pipe. */
+   Format: CHURN_RESP <12 pipe-separated counters>|<msg_id_hex>:<reason_char>:
+   <hops>:<dups>;...|<msg_id>:<reason_char>:<acks>:<decls>:<need>:<hops>;...
+   — the record lists ride after the final pipe; store records carry 6
+   colon-separated fields vs 4 for lookup records. */
 ChurnCounters parse_churn_response(const std::string& response_text) {
   ChurnCounters counters;
   std::istringstream tag_stream(response_text);
@@ -141,7 +147,7 @@ ChurnCounters parse_churn_response(const std::string& response_text) {
   std::istringstream fields(payload);
   std::string field;
   for (int field_index = 0;
-       field_index < 10 && std::getline(fields, field, '|'); field_index++) {
+       field_index < 12 && std::getline(fields, field, '|'); field_index++) {
     uint64_t value = strtoull(field.c_str(), nullptr, 10);
     switch (field_index) {
       case 0: counters.find_requested = value; break;
@@ -154,16 +160,28 @@ ChurnCounters parse_churn_response(const std::string& response_text) {
       case 7: counters.block_reply_events = value; break;
       case 8: counters.bg_rx_bytes = value; break;
       case 9: counters.bg_tx_bytes = value; break;
+      case 10: counters.store_ops_started = value; break;
+      case 11: counters.store_ops_zero_acks = value; break;
       default: break;
     }
   }
-  /* Whatever remains past the counter fields holds the record list. */
+  /* Whatever remains past the counter fields holds the record lists. */
   std::string record_section;
   std::getline(fields, record_section);
   std::istringstream record_stream(record_section);
   std::string record;
   while (std::getline(record_stream, record, ';')) {
-    if (!record.empty()) counters.records.push_back(record);
+    if (record.empty()) continue;
+    /* Classify by colon count: store records have 6 fields, lookups 4. */
+    int colon_count = 0;
+    for (char record_char : record) {
+      if (record_char == ':') colon_count++;
+    }
+    if (colon_count == 5) {
+      counters.store_records.push_back(record);
+    } else {
+      counters.records.push_back(record);
+    }
   }
   return counters;
 }

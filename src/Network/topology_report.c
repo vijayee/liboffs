@@ -52,7 +52,8 @@ static cbor_item_t* churn_report_encode(const churn_metrics_stats_t* churn_stats
     "duplicate_query_arrivals", "not_found_notifies",
     "ttl_expiries",            "block_reply_events",
     "block_reply_bytes",       "store_requests",
-    "store_acks",              "seeks_sent",
+    "store_acks",              "store_ops_started",
+    "store_ops_zero_acks",     "seeks_sent",
     "seek_offers_rx",          "rank_sends",
     "ping_block_rx",           "closest_nodes_rx",
     "bg_rx_bytes",             "bg_tx_bytes"};
@@ -61,14 +62,15 @@ static cbor_item_t* churn_report_encode(const churn_metrics_stats_t* churn_stats
     &churn_stats->duplicate_query_arrivals, &churn_stats->not_found_notifies,
     &churn_stats->ttl_expiries,             &churn_stats->block_reply_events,
     &churn_stats->block_reply_bytes,        &churn_stats->store_requests,
-    &churn_stats->store_acks,               &churn_stats->seeks_sent,
+    &churn_stats->store_acks,               &churn_stats->store_ops_started,
+    &churn_stats->store_ops_zero_acks,      &churn_stats->seeks_sent,
     &churn_stats->seek_offers_rx,           &churn_stats->rank_sends,
     &churn_stats->ping_block_rx,            &churn_stats->closest_nodes_rx,
     &churn_stats->bg_rx_bytes,              &churn_stats->bg_tx_bytes};
   size_t churn_counter_count =
     sizeof(churn_counter_keys) / sizeof(churn_counter_keys[0]);
 
-  /* 16 uint64 counters above + the dup LRU occupancy appended last. */
+  /* 18 uint64 counters above + the dup LRU occupancy appended last. */
   cbor_item_t* churn_map = cbor_new_definite_map(churn_counter_count + 1);
   for (size_t churn_index = 0; churn_index < churn_counter_count; churn_index++) {
     bool added = cbor_map_add(churn_map, (struct cbor_pair){
@@ -295,6 +297,12 @@ static void _decode_churn_map(cbor_item_t* value,
     } else if (churn_key_len == 10 &&
                strncmp(churn_key, "store_acks", 10) == 0) {
       metrics_out->churn.stats.store_acks = decoded;
+    } else if (churn_key_len == 17 &&
+               strncmp(churn_key, "store_ops_started", 17) == 0) {
+      metrics_out->churn.stats.store_ops_started = decoded;
+    } else if (churn_key_len == 19 &&
+               strncmp(churn_key, "store_ops_zero_acks", 19) == 0) {
+      metrics_out->churn.stats.store_ops_zero_acks = decoded;
     } else if (churn_key_len == 10 &&
                strncmp(churn_key, "seeks_sent", 10) == 0) {
       metrics_out->churn.stats.seeks_sent = decoded;

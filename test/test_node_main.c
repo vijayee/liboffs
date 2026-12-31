@@ -836,9 +836,13 @@ static void handle_ring_cmd(int client_fd) {
 /* CTRL_CHURN: dump Phase 0 churn counters + completed ring records as
    CHURN_RESP <find_requested>|<find_hops_forwarded>|<duplicate_query_arrivals>|
    <store_requests>|<store_acks>|<ttl_expiries>|<not_found_notifies>|
-   <block_reply_events>|<bg_rx_bytes>|<bg_tx_bytes>|
-   <msg_id>:<reason_char>:<hops>:<dups>;...
-   (completed ring records only, newest last; reason chars O/F/N/T/D/C). */
+   <block_reply_events>|<bg_rx_bytes>|<bg_tx_bytes>|<store_ops_started>|
+   <store_ops_zero_acks>|<lookup_records>|<store_records>
+   with lookup records <msg_id>:<reason_char>:<hops>:<dups>; and store
+   records <msg_id>:<reason_char>:<acks>:<decls>:<need>:<hops>; appended
+   newest last. Lookup reason chars O/F/N/T/D/C; store reason chars
+   O/C/T/H/A (O = OPEN records, which are SKIPPED); completed/closed
+   records only. */
 static void handle_churn_cmd(int client_fd) {
   if (g_node.network == NULL || g_node.network->topology_metrics == NULL) {
     send_response(client_fd, CTRL_RESP_ERROR " no network");
@@ -847,10 +851,12 @@ static void handle_churn_cmd(int client_fd) {
 
   churn_metrics_t* churn = &g_node.network->topology_metrics->churn;
   static const char churn_reason_chars[] = {'O', 'F', 'N', 'T', 'D', 'C'};
+  static const char churn_store_reason_chars[] = {'O', 'C', 'T', 'H', 'A'};
 
   char response[8192];
   int offset = snprintf(response, sizeof(response),
-                        "%s %llu|%llu|%llu|%llu|%llu|%llu|%llu|%llu|%llu|%llu|",
+                        "%s %llu|%llu|%llu|%llu|%llu|%llu|%llu|%llu|%llu|%llu|"
+                        "%llu|%llu|",
                         CTRL_RESP_CHURN,
                         (unsigned long long)churn->stats.find_requested,
                         (unsigned long long)churn->stats.find_hops_forwarded,
@@ -861,7 +867,9 @@ static void handle_churn_cmd(int client_fd) {
                         (unsigned long long)churn->stats.not_found_notifies,
                         (unsigned long long)churn->stats.block_reply_events,
                         (unsigned long long)churn->stats.bg_rx_bytes,
-                        (unsigned long long)churn->stats.bg_tx_bytes);
+                        (unsigned long long)churn->stats.bg_tx_bytes,
+                        (unsigned long long)churn->stats.store_ops_started,
+                        (unsigned long long)churn->stats.store_ops_zero_acks);
   if (offset < 0) {
     send_response(client_fd, CTRL_RESP_ERROR " churn format failed");
     return;
@@ -883,6 +891,30 @@ static void handle_churn_cmd(int client_fd) {
                                                 ? record->reason
                                                 : 0],
                          record->hops_forwarded, record->dup_arrivals);
+    if (wrote < 0) break;
+    offset += wrote;
+  }
+
+  size_t store_first = churn->store_ring_count > CHURN_STORE_RING_CAPACITY
+                           ? churn->store_ring_count - CHURN_STORE_RING_CAPACITY
+                           : 0;
+  for (size_t store_index = store_first;
+       store_index < churn->store_ring_count; store_index++) {
+    if (offset >= (int)sizeof(response) - 64) break;
+    const churn_store_record_t* store_record =
+        &churn->store_ring[store_index % CHURN_STORE_RING_CAPACITY];
+    if (store_record->reason == CHURN_STORE_OPEN) continue;
+    int wrote = snprintf(response + offset, sizeof(response) - offset,
+                         "%llX:%c:%u:%u:%u:%u;",
+                         (unsigned long long)store_record->message_id,
+                         churn_store_reason_chars[
+                             store_record->reason <= CHURN_STORE_ABORTED_NO_DATA
+                                 ? store_record->reason
+                                 : 0],
+                         store_record->accepted_count,
+                         store_record->decline_count,
+                         store_record->replicas_needed,
+                         store_record->hops_sent);
     if (wrote < 0) break;
     offset += wrote;
   }
