@@ -509,10 +509,17 @@ protected:
           << "Node " << idx << " failed to connect to relay";
     }
 
-    /* Extract node IDs and endpoint IDs from all nodes */
+    /* Extract node IDs and endpoint IDs from all nodes (poll for a
+       non-zero endpoint — the just-connected relay client may still be
+       publishing its registration; see make_full_mesh). */
     for (int idx = 0; idx < count; idx++) {
       size_t node_idx = nodes.size() - count + idx;
-      std::string status = send_command(nodes[node_idx].control_fd, CTRL_STATUS);
+      std::string status;
+      for (int poll_attempt = 0; poll_attempt < 60; poll_attempt++) {
+        status = send_command(nodes[node_idx].control_fd, CTRL_STATUS);
+        if (parse_endpoint_from_status(status) != 0) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+      }
       nodes[node_idx].node_id = parse_node_id_from_status(status);
       nodes[node_idx].endpoint_id = parse_endpoint_from_status(status);
       EXPECT_FALSE(nodes[node_idx].node_id.empty())
@@ -573,10 +580,19 @@ protected:
           << "Node " << idx << " failed to connect to relay";
     }
 
-    /* Extract node IDs and endpoint IDs */
+    /* Extract node IDs and endpoint IDs. Poll for a non-zero endpoint: a
+       relay client that just connected may still be publishing its
+       registration (the ADDR_RESPONSE stretch is 30x slower under
+       valgrind, and a zero endpoint later breaks ADD_PEER routing — the
+       relay then bounces "dest endpoint 0 not found"). */
     for (int idx = 0; idx < count; idx++) {
       size_t node_idx = nodes.size() - count + idx;
-      std::string status = send_command(nodes[node_idx].control_fd, CTRL_STATUS);
+      std::string status;
+      for (int poll_attempt = 0; poll_attempt < 60; poll_attempt++) {
+        status = send_command(nodes[node_idx].control_fd, CTRL_STATUS);
+        if (parse_endpoint_from_status(status) != 0) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+      }
       nodes[node_idx].node_id = parse_node_id_from_status(status);
       nodes[node_idx].endpoint_id = parse_endpoint_from_status(status);
       EXPECT_FALSE(nodes[node_idx].node_id.empty())
@@ -640,10 +656,17 @@ protected:
           << "Node " << idx << " failed to connect to relay";
     }
 
-    /* Extract node IDs and endpoint IDs */
+    /* Extract node IDs and endpoint IDs (poll for a non-zero endpoint —
+       the just-connected relay client may still be publishing its
+       registration; see make_full_mesh). */
     for (int idx = 0; idx < 4; idx++) {
       size_t node_idx = nodes.size() - 4 + idx;
-      std::string status = send_command(nodes[node_idx].control_fd, CTRL_STATUS);
+      std::string status;
+      for (int poll_attempt = 0; poll_attempt < 60; poll_attempt++) {
+        status = send_command(nodes[node_idx].control_fd, CTRL_STATUS);
+        if (parse_endpoint_from_status(status) != 0) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+      }
       nodes[node_idx].node_id = parse_node_id_from_status(status);
       nodes[node_idx].endpoint_id = parse_endpoint_from_status(status);
       EXPECT_FALSE(nodes[node_idx].node_id.empty())

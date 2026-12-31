@@ -6353,14 +6353,16 @@ static void network_handle_recall_accept(network_t* network, message_t* msg) {
   } else {
     size_t pending_index = network_cache_pending_append(
         network, hash_buf, NETWORK_CACHE_PENDING_RECALL_SERVE);
-    if (pending_index != (size_t)-1) {
-      network->cache_pending[pending_index].message_id = accept->message_id;
-      memcpy(&network->cache_pending[pending_index].sender_id,
-             &accept->sender_id, sizeof(node_id_t));
-      network_cache_pending_send_get(network, pending_index, 0, 0);
+    /* Ownership moved to the pending (same contract as every other
+       append site): on failure the append does NOT own it, so destroy;
+       on success the CACHE_GET_RESULT handler releases it. Destroying
+       here too under-freed the buffer (double release while the get +
+       result payloads still referenced it) and corrupted the heap
+       (node A segfault mid-recall). */
+    if (pending_index == (size_t)-1) {
+      buffer_destroy(hash_buf);
     }
   }
-  buffer_destroy(hash_buf);
 
 
   // Check wanted_list — notify any local requesters waiting for this block.
