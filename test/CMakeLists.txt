@@ -109,6 +109,7 @@ if (BUILD_TESTING)
             test_block_cache_api.cpp
             test_health_handler.cpp
             test_churn_metrics.cpp
+            test_topology_report_churn.cpp
             test_health_wire.cpp
             test_unix_transport.cpp
             test_health_http.cpp

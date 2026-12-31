@@ -41,10 +41,61 @@ static int _cbor_to_node_id(cbor_item_t* item, node_id_t* out) {
   return 0;
 }
 
+/* Encode the Phase 0 churn counters as a nested string-keyed map.
+   Returns NULL only when the caller passed no stats pointer (no churn
+   section is emitted) or a libcbor map operation failed. */
+static cbor_item_t* churn_report_encode(const churn_metrics_stats_t* churn_stats) {
+  if (churn_stats == NULL) return NULL;
+
+  static const char* churn_counter_keys[] = {
+    "find_requested",          "find_hops_forwarded",
+    "duplicate_query_arrivals", "not_found_notifies",
+    "ttl_expiries",            "block_reply_events",
+    "block_reply_bytes",       "store_requests",
+    "store_acks",              "seeks_sent",
+    "seek_offers_rx",          "rank_sends",
+    "ping_block_rx",           "closest_nodes_rx",
+    "bg_rx_bytes",             "bg_tx_bytes"};
+  const uint64_t* churn_counter_values[] = {
+    &churn_stats->find_requested,           &churn_stats->find_hops_forwarded,
+    &churn_stats->duplicate_query_arrivals, &churn_stats->not_found_notifies,
+    &churn_stats->ttl_expiries,             &churn_stats->block_reply_events,
+    &churn_stats->block_reply_bytes,        &churn_stats->store_requests,
+    &churn_stats->store_acks,               &churn_stats->seeks_sent,
+    &churn_stats->seek_offers_rx,           &churn_stats->rank_sends,
+    &churn_stats->ping_block_rx,            &churn_stats->closest_nodes_rx,
+    &churn_stats->bg_rx_bytes,              &churn_stats->bg_tx_bytes};
+  size_t churn_counter_count =
+    sizeof(churn_counter_keys) / sizeof(churn_counter_keys[0]);
+
+  /* 16 uint64 counters above + the dup LRU occupancy appended last. */
+  cbor_item_t* churn_map = cbor_new_definite_map(churn_counter_count + 1);
+  for (size_t churn_index = 0; churn_index < churn_counter_count; churn_index++) {
+    bool added = cbor_map_add(churn_map, (struct cbor_pair){
+      .key = cbor_move(cbor_build_string(churn_counter_keys[churn_index])),
+      .value = cbor_move(cbor_build_uint64(*churn_counter_values[churn_index]))});
+    if (!added) {
+      cbor_decref(&churn_map);
+      return NULL;
+    }
+  }
+
+  /* dup_lru_count is size_t, not uint64_t, so it rides outside the
+     counter table instead of through a pointer cast. */
+  bool dup_added = cbor_map_add(churn_map, (struct cbor_pair){
+    .key = cbor_move(cbor_build_string("dup_lru_count")),
+    .value = cbor_move(cbor_build_uint64((uint64_t)churn_stats->dup_lru_count))});
+  if (!dup_added) {
+    cbor_decref(&churn_map);
+    return NULL;
+  }
+  return churn_map;
+}
+
 cbor_item_t* topology_report_encode(const node_id_t* reporter_id,
                                     uint64_t timestamp_ms,
                                     const topology_metrics_t* metrics) {
-  cbor_item_t* root = cbor_new_definite_map(11);
+  cbor_item_t* root = cbor_new_definite_map(12);
 
   /* reporter node_id */
   cbor_map_add(root, (struct cbor_pair){
@@ -183,7 +234,89 @@ cbor_item_t* topology_report_encode(const node_id_t* reporter_id,
   cbor_map_add(root, (struct cbor_pair){
     .key = cbor_move(cbor_build_string("rings")), .value = cbor_move(rings)});
 
+  /* churn counters (Phase 0): appended last so existing report consumers
+     that skip unknown keys stay unaffected (append-only wire change). */
+  cbor_item_t* churn_map = churn_report_encode(&metrics->churn.stats);
+  if (churn_map == NULL) {
+    cbor_decref(&root);
+    return NULL;
+  }
+  cbor_map_add(root, (struct cbor_pair){
+    .key = cbor_move(cbor_build_string("churn")), .value = cbor_move(churn_map)});
+
   return root;
+}
+
+/* Decode the nested "churn" counter map into metrics_out (Phase 0).
+   Unknown subkeys are skipped so newer reporters stay decodable; a
+   subvalue that is not an unsigned integer leaves the counter at 0. */
+static void _decode_churn_map(cbor_item_t* value,
+                              topology_metrics_t* metrics_out) {
+  if (!cbor_isa_map(value)) return;
+
+  size_t churn_map_size = cbor_map_size(value);
+  struct cbor_pair* churn_pairs = cbor_map_handle(value);
+  for (size_t churn_index = 0; churn_index < churn_map_size; churn_index++) {
+    const char* churn_key =
+      (const char*)cbor_string_handle(churn_pairs[churn_index].key);
+    size_t churn_key_len = cbor_string_length(churn_pairs[churn_index].key);
+    cbor_item_t* churn_value = churn_pairs[churn_index].value;
+    uint64_t decoded = cbor_isa_uint(churn_value)
+                         ? cbor_get_int(churn_value)
+                         : 0;
+
+    if (churn_key_len == 14 && strncmp(churn_key, "find_requested", 14) == 0) {
+      metrics_out->churn.stats.find_requested = decoded;
+    } else if (churn_key_len == 19 &&
+               strncmp(churn_key, "find_hops_forwarded", 19) == 0) {
+      metrics_out->churn.stats.find_hops_forwarded = decoded;
+    } else if (churn_key_len == 24 &&
+               strncmp(churn_key, "duplicate_query_arrivals", 24) == 0) {
+      metrics_out->churn.stats.duplicate_query_arrivals = decoded;
+    } else if (churn_key_len == 18 &&
+               strncmp(churn_key, "not_found_notifies", 18) == 0) {
+      metrics_out->churn.stats.not_found_notifies = decoded;
+    } else if (churn_key_len == 12 &&
+               strncmp(churn_key, "ttl_expiries", 12) == 0) {
+      metrics_out->churn.stats.ttl_expiries = decoded;
+    } else if (churn_key_len == 18 &&
+               strncmp(churn_key, "block_reply_events", 18) == 0) {
+      metrics_out->churn.stats.block_reply_events = decoded;
+    } else if (churn_key_len == 17 &&
+               strncmp(churn_key, "block_reply_bytes", 17) == 0) {
+      metrics_out->churn.stats.block_reply_bytes = decoded;
+    } else if (churn_key_len == 14 &&
+               strncmp(churn_key, "store_requests", 14) == 0) {
+      metrics_out->churn.stats.store_requests = decoded;
+    } else if (churn_key_len == 10 &&
+               strncmp(churn_key, "store_acks", 10) == 0) {
+      metrics_out->churn.stats.store_acks = decoded;
+    } else if (churn_key_len == 10 &&
+               strncmp(churn_key, "seeks_sent", 10) == 0) {
+      metrics_out->churn.stats.seeks_sent = decoded;
+    } else if (churn_key_len == 14 &&
+               strncmp(churn_key, "seek_offers_rx", 14) == 0) {
+      metrics_out->churn.stats.seek_offers_rx = decoded;
+    } else if (churn_key_len == 10 &&
+               strncmp(churn_key, "rank_sends", 10) == 0) {
+      metrics_out->churn.stats.rank_sends = decoded;
+    } else if (churn_key_len == 13 &&
+               strncmp(churn_key, "ping_block_rx", 13) == 0) {
+      metrics_out->churn.stats.ping_block_rx = decoded;
+    } else if (churn_key_len == 16 &&
+               strncmp(churn_key, "closest_nodes_rx", 16) == 0) {
+      metrics_out->churn.stats.closest_nodes_rx = decoded;
+    } else if (churn_key_len == 11 &&
+               strncmp(churn_key, "bg_rx_bytes", 11) == 0) {
+      metrics_out->churn.stats.bg_rx_bytes = decoded;
+    } else if (churn_key_len == 11 &&
+               strncmp(churn_key, "bg_tx_bytes", 11) == 0) {
+      metrics_out->churn.stats.bg_tx_bytes = decoded;
+    } else if (churn_key_len == 13 &&
+               strncmp(churn_key, "dup_lru_count", 13) == 0) {
+      metrics_out->churn.stats.dup_lru_count = (size_t)decoded;
+    }
+  }
 }
 
 int topology_report_decode(cbor_item_t* item,
@@ -222,7 +355,10 @@ int topology_report_decode(cbor_item_t* item,
           metrics_out->peer_snapshot_capacity = peer_count;
           for (size_t peer_index = 0; peer_index < peer_count; peer_index++) {
             cbor_item_t* peer_item = cbor_array_get(peers, peer_index);
-            if (!cbor_isa_map(peer_item)) continue;
+            if (!cbor_isa_map(peer_item)) {
+              cbor_decref(&peer_item);
+              continue;
+            }
             peer_metrics_snapshot_t* snap = &metrics_out->peer_snapshots[peer_index];
             size_t pmap_size = cbor_map_size(peer_item);
             struct cbor_pair* ppairs = cbor_map_handle(peer_item);
@@ -243,9 +379,13 @@ int topology_report_decode(cbor_item_t* item,
                                           : 0;
               }
             }
+            /* cbor_array_get returned its own reference. */
+            cbor_decref(&peer_item);
           }
         }
       }
+    } else if (key_len == 5 && strncmp(key, "churn", 5) == 0) {
+      _decode_churn_map(pairs[index].value, metrics_out);
     }
   }
   return 0;
