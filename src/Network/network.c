@@ -2981,13 +2981,13 @@ static void network_wanted_list_timeout_cb(buffer_t* hash,
       result_msg.payload = result;
       result_msg.payload_destroy = network_find_block_result_destroy;
       actor_send_priority(req->actor, &result_msg);
-      if (network != NULL && network->topology_metrics != NULL) {
+      if (network->topology_metrics != NULL) {
         network->topology_metrics->churn.stats.not_found_notifies++;
       }
     }
     req = req->next;
   }
-  if (network != NULL && network->topology_metrics != NULL) {
+  if (network->topology_metrics != NULL) {
     topology_metrics_churn_lookup_close(
         network->topology_metrics, message_id,
         &network->authority->local_id, CHURN_LOOKUP_DEADLINE, 0);
@@ -5201,12 +5201,12 @@ static void network_handle_find_block_response(network_t* network, message_t* ms
         /* Phase 0 churn: the wanted entry (about to be removed below) holds
            the request nonce the ring record was opened with — probe it
            BEFORE the remove so the close keys on the same (origin,
-           message_id). Fall back to the response's message_id. */
+           message_id). No probe (forwarder, already-swept entry) means no
+           close — falling back to response->message_id could close the
+           wrong lookup (nonce collision across origins). */
         wanted_entry_t* wanted_probe = wanted_list_get(network->wanted_list, hash_buf);
         uint64_t bound_message_id =
-            (wanted_probe != NULL && wanted_probe->message_id != 0)
-                ? wanted_probe->message_id
-                : response->message_id;
+            (wanted_probe != NULL) ? wanted_probe->message_id : 0;
         wanted_requester_t* requesters = wanted_list_remove(network->wanted_list, hash_buf);
         if (requesters != NULL) {
           wanted_requester_t* req = requesters;
@@ -5221,7 +5221,8 @@ static void network_handle_find_block_response(network_t* network, message_t* ms
             result_msg.payload = result;
             result_msg.payload_destroy = network_find_block_result_destroy;
             actor_send_priority(req->actor, &result_msg);
-            if (network->topology_metrics != NULL) {
+            if (network->topology_metrics != NULL &&
+                response->block_data != NULL) {
               network->topology_metrics->churn.stats.block_reply_events++;
               network->topology_metrics->churn.stats.block_reply_bytes +=
                   response->block_data_len;
@@ -5644,7 +5645,8 @@ static void network_handle_store_block(network_t* network, message_t* msg) {
               result_msg.payload = result;
               result_msg.payload_destroy = network_find_block_result_destroy;
               actor_send_priority(req->actor, &result_msg);
-              if (network->topology_metrics != NULL) {
+              if (network->topology_metrics != NULL &&
+                  store->block_data != NULL) {
                 network->topology_metrics->churn.stats.block_reply_events++;
                 network->topology_metrics->churn.stats.block_reply_bytes +=
                     store->block_data_len;
@@ -6361,7 +6363,8 @@ static void network_handle_recall_accept(network_t* network, message_t* msg) {
           result_msg.payload = result;
           result_msg.payload_destroy = network_find_block_result_destroy;
           actor_send_priority(req->actor, &result_msg);
-          if (network->topology_metrics != NULL) {
+          if (network->topology_metrics != NULL &&
+              accept->block_data != NULL) {
             network->topology_metrics->churn.stats.block_reply_events++;
             network->topology_metrics->churn.stats.block_reply_bytes +=
                 accept->block_data_len;

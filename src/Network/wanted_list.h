@@ -74,7 +74,9 @@ bool wanted_list_check(wanted_list_t* wl, buffer_t* hash);
 wanted_entry_t* wanted_list_find(wanted_list_t* wl, buffer_t* hash);
 
 /* Get (without removing) an entry. Same as wanted_list_find; named for the
-   fanout/not_found accounting use case in Task 4. */
+   fanout/not_found accounting use case and for the found-delivery sites that
+   probe the entry's bound message_id BEFORE wanted_list_remove (Phase 0
+   churn ring closes). */
 wanted_entry_t* wanted_list_get(wanted_list_t* wl, buffer_t* hash);
 
 /* Add `actor` as a requester for `hash`. If an entry already exists, only the
