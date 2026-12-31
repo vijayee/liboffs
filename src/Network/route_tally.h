@@ -2,6 +2,7 @@
 #define OFFS_ROUTE_TALLY_H
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 /* Route-choice observation tallies (Phase 0 slice 3): filled by
    find_block_execute / store_block_execute, NULL-tolerant on the
