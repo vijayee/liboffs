@@ -782,7 +782,7 @@ void network_find_block_result_destroy(void* ptr) {
 struct store_pending_t;
 static store_pending_t* network_store_pending_append(network_t* network, uint64_t message_id, actor_t* reply_to, buffer_t* hash, uint32_t block_fib, uint8_t replicas_needed, uint64_t deadline_ms);
 static store_pending_t* network_store_pending_find(network_t* network, uint64_t message_id);
-static void network_store_pending_finalize(network_t* network, store_pending_t* entry, size_t entry_index);
+static void network_store_pending_finalize(network_t* network, store_pending_t* entry, size_t entry_index, churn_store_reason_e churn_reason);
 static void network_deliver_to_interested_peers(network_t* network, const buffer_t* hash, const block_t* block, const node_id_t* exclude_id);
 static void network_find_forward(network_t* network, const wire_find_block_t* find_in);
 static void network_local_find_resume(network_t* network, buffer_t* hash,
@@ -1313,6 +1313,14 @@ static void network_handle_store_carry_result(
        against a block we cannot supply; the store does not go out
        (the block stays local; the origin's reply times out). */
     log_info("store: carry read-back missed; keeping block local");
+    /* Phase 0 churn: the shed's store-then-delete abort — record and
+       close the lifecycle so the never-sent store is visible. */
+    topology_metrics_churn_store_open(network->topology_metrics,
+                                      state.message_id, result->hash->data,
+                                      state.replicas_needed, 0, now_ts);
+    topology_metrics_churn_store_close(network->topology_metrics,
+                                       state.message_id,
+                                       CHURN_STORE_ABORTED_NO_DATA);
     return;
   }
   net_node_t* next_hops[STORE_BLOCK_FORWARD_FANOUT];
@@ -1373,6 +1381,17 @@ static void network_handle_store_carry_result(
   // The local decision counts as one acceptance if forward_result == ACCEPTED.
   // See audit #21.
   if (pending->reply_to != NULL) {
+    /* Phase 0 churn: open the origin store record (ack + finalize hooks
+       correlate by message_id). Only pending-tracked stores are recorded —
+       reply_to == NULL stores have no aggregation to observe. The record
+       counts REMOTE acknowledgments only; the pending's local-accept seed
+       (accepted_count = 1 below) is not reflected in the record. No
+       per-hop send-success count exists (conn_state_send return is not
+       checked), so hops_sent mirrors next_hop_count. */
+    topology_metrics_churn_store_open(network->topology_metrics,
+                                      state.message_id, result->hash->data,
+                                      state.replicas_needed,
+                                      (uint16_t)next_hop_count, now_ts);
     uint64_t deadline_ms =
         now_ts + (uint64_t)network->request_timeout_ms;
     store_pending_t* store_entry = network_store_pending_append(
@@ -1394,7 +1413,8 @@ static void network_handle_store_carry_result(
             network, state.message_id);
         if (fresh != NULL) {
           size_t fresh_index = (size_t)(fresh - network->store_pending);
-          network_store_pending_finalize(network, fresh, fresh_index);
+          network_store_pending_finalize(network, fresh, fresh_index,
+                                         CHURN_STORE_NO_HOPS);
         }
       }
     }
@@ -3570,9 +3590,12 @@ static void network_store_pending_remove(network_t* network, size_t index) {
 
 // Send the aggregated StoreBlock result to reply_to and remove the entry.
 // `accepted` is 1 if at least one replica (local or remote) accepted.
+// `churn_reason` closes the observation record opened at the origin
+// fan-out (COMPLETED / TIMEOUT / NO_HOPS).
 static void network_store_pending_finalize(network_t* network,
                                             store_pending_t* entry,
-                                            size_t entry_index) {
+                                            size_t entry_index,
+                                            churn_store_reason_e churn_reason) {
   if (entry == NULL || entry->reply_to == NULL) {
     network_store_pending_remove(network, entry_index);
     return;
@@ -3590,6 +3613,10 @@ static void network_store_pending_finalize(network_t* network,
     result_msg.payload_destroy = free;
     actor_send(entry->reply_to, &result_msg);
   }
+  /* Phase 0 churn: close the origin record with the reason this finalize
+     took (ack-complete, deadline sweep, or immediate no-hops). */
+  topology_metrics_churn_store_close(network->topology_metrics,
+                                     entry->message_id, churn_reason);
   network_store_pending_remove(network, entry_index);
 }
 
@@ -3717,7 +3744,8 @@ static void network_handle_request_timeout_tick(network_t* network,
   while (store_idx < network->store_pending_count) {
     store_pending_t* pending = &network->store_pending[store_idx];
     if (pending->deadline_ms != 0 && pending->deadline_ms <= now_ms) {
-      network_store_pending_finalize(network, pending, store_idx);
+      network_store_pending_finalize(network, pending, store_idx,
+                                     CHURN_STORE_TIMEOUT);
       /* Don't advance — the finalize removed the slot. */
     } else {
       store_idx++;
@@ -6000,9 +6028,17 @@ static void network_handle_store_block_response(network_t* network, message_t* m
         if (pending->replicas_remaining > 0) {
           pending->replicas_remaining--;
         }
+        /* Phase 0 churn: mirror the remote ack/decline onto the open store
+           record (the pending's post-decrement replicas_remaining). Only
+           pending-matched responses are observed. */
+        topology_metrics_churn_store_ack(network->topology_metrics,
+                                         pending->message_id,
+                                         response->accepted,
+                                         pending->replicas_remaining);
         if (pending->replicas_remaining == 0) {
           size_t pending_index = (size_t)(pending - network->store_pending);
-          network_store_pending_finalize(network, pending, pending_index);
+          network_store_pending_finalize(network, pending, pending_index,
+                                         CHURN_STORE_COMPLETED);
         }
       }
     }
