@@ -144,7 +144,10 @@ health_data_t health_data_collect(const health_context_t* ctx) {
       data.has_churn = 1;
       data.churn = snap.churn;
       data.churn_ring_count = snap.churn_ring_count;
-      memcpy(data.churn_ring, snap.churn_ring, sizeof(data.churn_ring));
+      if (data.churn_ring_count > 0) {
+        memcpy(data.churn_ring, snap.churn_ring,
+               data.churn_ring_count * sizeof(data.churn_ring[0]));
+      }
     }
   }
 
@@ -275,6 +278,8 @@ cJSON* health_data_to_json_ex(const health_data_t* data,
         char origin_hex[2 * 8 + 1];
         char hash_hex[2 * 4 + 1];
         _health_hex_prefix(record->origin_id.hash, 8, origin_hex);
+        /* Spec: 8-hex block-hash prefix (4 bytes) — keeps dump lines short;
+           the record still stores 8 bytes. */
         _health_hex_prefix(record->hash_prefix, 4, hash_hex);
         cJSON_AddStringToObject(entry, "origin", origin_hex);
         cJSON_AddStringToObject(entry, "hash", hash_hex);

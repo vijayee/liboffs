@@ -257,7 +257,9 @@ TEST(HealthHandler, ToJsonIncludesChurnBlock) {
   cJSON_Delete(json);
 
   EXPECT_NE(text.find("\"find_requested\":3"), std::string::npos);
+  /* lookups must be nested INSIDE the churn object (not at the root). */
   EXPECT_NE(text.find("\"lookups\""), std::string::npos);
+  EXPECT_GT(text.find("\"lookups\""), text.find("\"churn\":{"));
   EXPECT_NE(text.find("\"origin\":\"a0a0a0a0a0a0a0a0\""), std::string::npos);
   EXPECT_NE(text.find("\"hash\":\"bbbbbbbb\""), std::string::npos);
   EXPECT_NE(text.find("\"reason\":\"FOUND\""), std::string::npos);
