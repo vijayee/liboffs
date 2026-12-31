@@ -1524,6 +1524,13 @@ static void handle_command(int client_fd, char* line) {
   } else if (strncmp(line, CTRL_FETCH_FILE " ", strlen(CTRL_FETCH_FILE) + 1) == 0) {
     const char* fetch_args = line + strlen(CTRL_FETCH_FILE) + 1;
     handle_fetch_file(client_fd, fetch_args);
+  } else if (strcmp(line, CTRL_RELAY_RECONNECT) == 0) {
+    if (g_node.network != NULL && g_node.network->relay != NULL) {
+      relay_client_force_reconnect(g_node.network->relay);
+      send_response(client_fd, CTRL_RESP_OK);
+    } else {
+      send_response(client_fd, CTRL_RESP_ERROR " no relay client");
+    }
   } else if (strncmp(line, CTRL_FORCE_RELAY_ENDPOINT " ",
                 strlen(CTRL_FORCE_RELAY_ENDPOINT) + 1) == 0) {
     uint32_t endpoint_id = (uint32_t)atol(line + strlen(CTRL_FORCE_RELAY_ENDPOINT) + 1);
