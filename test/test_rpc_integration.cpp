@@ -17,6 +17,7 @@
 #include <chrono>
 #include <sstream>
 #include <cstdlib>
+#include <thread>
 extern "C" {
 #include "../src/Network/find_block.h"
 }
@@ -106,6 +107,68 @@ struct HebbianEntry {
   std::string node_id;
   float weight;
 };
+
+/* ---- Parsed Phase 0 churn state ---- */
+
+struct ChurnCounters {
+  uint64_t find_requested = 0;
+  uint64_t find_hops_forwarded = 0;
+  uint64_t duplicate_query_arrivals = 0;
+  uint64_t store_requests = 0;
+  uint64_t store_acks = 0;
+  uint64_t ttl_expiries = 0;
+  uint64_t not_found_notifies = 0;
+  uint64_t block_reply_events = 0;
+  uint64_t bg_rx_bytes = 0;
+  uint64_t bg_tx_bytes = 0;
+  std::vector<std::string> records;
+};
+
+namespace {
+
+/* Parse the CHURN_RESP line emitted by handle_churn_cmd.
+   Format: CHURN_RESP <10 pipe-separated counters>|<msg_id_hex>:<reason_char>:
+   <hops>:<dups>;... — the record list rides after the final pipe. */
+ChurnCounters parse_churn_response(const std::string& response_text) {
+  ChurnCounters counters;
+  std::istringstream tag_stream(response_text);
+  std::string tag;
+  std::string payload;
+  std::getline(tag_stream, tag, ' ');
+  std::getline(tag_stream, payload);
+  if (tag.find("CHURN_RESP") == std::string::npos) return counters;
+
+  std::istringstream fields(payload);
+  std::string field;
+  for (int field_index = 0;
+       field_index < 10 && std::getline(fields, field, '|'); field_index++) {
+    uint64_t value = strtoull(field.c_str(), nullptr, 10);
+    switch (field_index) {
+      case 0: counters.find_requested = value; break;
+      case 1: counters.find_hops_forwarded = value; break;
+      case 2: counters.duplicate_query_arrivals = value; break;
+      case 3: counters.store_requests = value; break;
+      case 4: counters.store_acks = value; break;
+      case 5: counters.ttl_expiries = value; break;
+      case 6: counters.not_found_notifies = value; break;
+      case 7: counters.block_reply_events = value; break;
+      case 8: counters.bg_rx_bytes = value; break;
+      case 9: counters.bg_tx_bytes = value; break;
+      default: break;
+    }
+  }
+  /* Whatever remains past the counter fields holds the record list. */
+  std::string record_section;
+  std::getline(fields, record_section);
+  std::istringstream record_stream(record_section);
+  std::string record;
+  while (std::getline(record_stream, record, ';')) {
+    if (!record.empty()) counters.records.push_back(record);
+  }
+  return counters;
+}
+
+}  // namespace
 
 /* ---- Per-process descriptor (for relay) ---- */
 
@@ -732,6 +795,30 @@ protected:
     return result;
   }
 
+  /* Poll a node's churn state until a closed ring record with a reason char
+     in the accepted set appears (records are
+     "<msg_id_hex>:<reason_char>:<hops>:<dups>"). Returns the last parsed
+     ChurnCounters (records included). */
+  ChurnCounters wait_for_closed_record(int control_fd,
+                                       const std::string& reasons,
+                                       int max_seconds) {
+    ChurnCounters counters;
+    for (int second = 0; second < max_seconds; second++) {
+      std::this_thread::sleep_for(std::chrono::seconds(1));
+      counters = parse_churn_response(send_command(control_fd, CTRL_CHURN));
+      for (const std::string& record : counters.records) {
+        size_t reason_position = record.find(':');
+        size_t second_colon = record.find(':', reason_position + 1);
+        if (reason_position != std::string::npos &&
+            second_colon != std::string::npos &&
+            reasons.find(record[reason_position + 1]) != std::string::npos) {
+          return counters;
+        }
+      }
+    }
+    return counters;
+  }
+
   void clear_events(int control_fd) {
     send_command(control_fd, CTRL_CLEAR_EVENTS);
   }
@@ -944,6 +1031,22 @@ TEST_F(RpcIntegrationTest, FindBlockTTLExpiry) {
   auto events_c = get_events(chain[2].control_fd);
   EXPECT_TRUE(has_event(events_c, MSG_DIRECTION_RECEIVED_VAL, WIRE_FIND_BLOCK_VAL))
       << "Node C should have received FIND_BLOCK";
+
+  /* Phase 0 churn: unfindable hash terminates as NOT_FOUND (chain of 4
+     cannot exhaust TTL 6), so the origin's ring record closes. */
+  ChurnCounters churn_a =
+      wait_for_closed_record(chain[0].control_fd, "DN", 15);
+  ASSERT_GT(churn_a.records.size(), 0u)
+      << "Origin node A should record a closed ring lookup (deadline or "
+         "not-found)";
+  bool any_hop_forwarded = false;
+  for (size_t idx = 1; idx < chain.size(); idx++) {
+    ChurnCounters churn_hop = parse_churn_response(
+        send_command(chain[idx].control_fd, CTRL_CHURN));
+    if (churn_hop.find_hops_forwarded > 0) any_hop_forwarded = true;
+  }
+  EXPECT_TRUE(any_hop_forwarded)
+      << "Intermediate chain nodes should count forwarded find hops";
 #endif
 }
 
@@ -982,6 +1085,16 @@ TEST_F(RpcIntegrationTest, StoreBlockReplicationChain) {
   auto events_b = get_events(chain[1].control_fd);
   EXPECT_TRUE(has_event(events_b, MSG_DIRECTION_RECEIVED_VAL, WIRE_FIND_BLOCK_RESPONSE_VAL))
       << "Node B should have received FIND_BLOCK_RESPONSE";
+
+  /* Phase 0 churn: the origin (node B) records a completed lookup and the
+     block reply bytes flow through. */
+  ChurnCounters churn_b_wait =
+      wait_for_closed_record(chain[1].control_fd, "F", 10);
+  ASSERT_GT(churn_b_wait.records.size(), 0u)
+      << "Origin node B should record a completed ring lookup";
+  ASSERT_GT(churn_b_wait.block_reply_events, 0u)
+      << "Origin node B should count block reply events after the found "
+         "delivery";
 #endif
 }
 
@@ -1277,6 +1390,25 @@ TEST_F(RpcIntegrationTest, GossipDiscoveryDiamond) {
   }
   EXPECT_LE(total_gossip_events, 40u)
       << "Total gossip traffic should be bounded, got " << total_gossip_events;
+
+  /* Phase 0 churn: gossip traffic shows up in the background byte counters.
+     Poll up to 5s in case the last gossip tick has not drained yet. */
+  bool any_background_traffic = false;
+  for (int poll_second = 0; poll_second < 5 && !any_background_traffic;
+       poll_second++) {
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    for (size_t idx = 0; idx < diamond.size(); idx++) {
+      ChurnCounters churn = parse_churn_response(
+          send_command(diamond[idx].control_fd, CTRL_CHURN));
+      if (churn.bg_tx_bytes > 0) {
+        any_background_traffic = true;
+        break;
+      }
+    }
+  }
+  EXPECT_TRUE(any_background_traffic)
+      << "At least one diamond node should have counted background tx bytes "
+         "(gossip)";
 #endif
 }
 

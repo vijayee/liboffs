@@ -833,6 +833,63 @@ static void handle_ring_cmd(int client_fd) {
   send_response(client_fd, response);
 }
 
+/* CTRL_CHURN: dump Phase 0 churn counters + completed ring records as
+   CHURN_RESP <find_requested>|<find_hops_forwarded>|<duplicate_query_arrivals>|
+   <store_requests>|<store_acks>|<ttl_expiries>|<not_found_notifies>|
+   <block_reply_events>|<bg_rx_bytes>|<bg_tx_bytes>|
+   <msg_id>:<reason_char>:<hops>:<dups>;...
+   (completed ring records only, newest last; reason chars O/F/N/T/D/C). */
+static void handle_churn_cmd(int client_fd) {
+  if (g_node.network == NULL || g_node.network->topology_metrics == NULL) {
+    send_response(client_fd, CTRL_RESP_ERROR " no network");
+    return;
+  }
+
+  churn_metrics_t* churn = &g_node.network->topology_metrics->churn;
+  static const char churn_reason_chars[] = {'O', 'F', 'N', 'T', 'D', 'C'};
+
+  char response[8192];
+  int offset = snprintf(response, sizeof(response),
+                        "%s %llu|%llu|%llu|%llu|%llu|%llu|%llu|%llu|%llu|%llu|",
+                        CTRL_RESP_CHURN,
+                        (unsigned long long)churn->stats.find_requested,
+                        (unsigned long long)churn->stats.find_hops_forwarded,
+                        (unsigned long long)churn->stats.duplicate_query_arrivals,
+                        (unsigned long long)churn->stats.store_requests,
+                        (unsigned long long)churn->stats.store_acks,
+                        (unsigned long long)churn->stats.ttl_expiries,
+                        (unsigned long long)churn->stats.not_found_notifies,
+                        (unsigned long long)churn->stats.block_reply_events,
+                        (unsigned long long)churn->stats.bg_rx_bytes,
+                        (unsigned long long)churn->stats.bg_tx_bytes);
+  if (offset < 0) {
+    send_response(client_fd, CTRL_RESP_ERROR " churn format failed");
+    return;
+  }
+
+  size_t record_first = churn->ring_count > CHURN_LOOKUP_RING_CAPACITY
+                            ? churn->ring_count - CHURN_LOOKUP_RING_CAPACITY
+                            : 0;
+  for (size_t record_index = record_first; record_index < churn->ring_count;
+       record_index++) {
+    if (offset >= (int)sizeof(response) - 64) break;
+    const churn_lookup_record_t* record =
+        &churn->ring[record_index % CHURN_LOOKUP_RING_CAPACITY];
+    if (record->reason == CHURN_LOOKUP_OPEN) continue;
+    int wrote = snprintf(response + offset, sizeof(response) - offset,
+                         "%llX:%c:%u:%u;",
+                         (unsigned long long)record->message_id,
+                         churn_reason_chars[record->reason <= CHURN_LOOKUP_CANCELLED
+                                                ? record->reason
+                                                : 0],
+                         record->hops_forwarded, record->dup_arrivals);
+    if (wrote < 0) break;
+    offset += wrote;
+  }
+
+  send_response(client_fd, response);
+}
+
 static void handle_closest_nodes_cmd(int client_fd, const char* target_id_str) {
   if (g_node.network == NULL) {
     send_response(client_fd, CTRL_RESP_ERROR " no network");
@@ -1589,6 +1646,12 @@ static void handle_command(int client_fd, char* line) {
   } else if (strcmp(line, CTRL_RING) == 0) {
 #ifdef OFFS_TEST
     handle_ring_cmd(client_fd);
+#else
+    send_response(client_fd, CTRL_RESP_ERROR " not available");
+#endif
+  } else if (strcmp(line, CTRL_CHURN) == 0) {
+#ifdef OFFS_TEST
+    handle_churn_cmd(client_fd);
 #else
     send_response(client_fd, CTRL_RESP_ERROR " not available");
 #endif
