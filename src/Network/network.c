@@ -568,11 +568,13 @@ int network_metrics_snapshot_request(network_t* network, uint32_t timeout_ms,
 
 
 
+  int result = request->result;
+
   *out = request->metrics;
 
   _network_peer_request_free(request);
 
-  return request->result;
+  return result;
 
 }
 
