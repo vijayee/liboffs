@@ -26,8 +26,11 @@ void quic_peer_broadcast(network_t* network, cbor_item_t* cbor_msg);
 
 /* Per-message stream send (OFFS-254 structural fix): the message opens its
  * own unidirectional stream, flushes with FIN, and closes via the listener's
- * deferred stack. Salutations keep the persistent stream. */
+ * deferred stack. Salutations keep the persistent stream.
+ * out_wire_bytes (optional, may be NULL) receives the serialized wire size
+ * of the last attempted send — bytes counted on the wire-attempt, not
+ * delivery. Stays 0 when every attempt failed to serialize. */
 int quic_peer_send_data(network_t* network, peer_connection_t* peer,
-                        cbor_item_t* cbor_msg);
+                        cbor_item_t* cbor_msg, size_t* out_wire_bytes);
 
 #endif // OFFS_QUIC_PEER_SEND_H

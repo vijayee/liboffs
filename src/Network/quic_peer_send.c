@@ -185,7 +185,8 @@ static int quic_peer_send_data_attempt(network_t* network,
                                        peer_connection_t* peer,
                                        const struct QUIC_API_TABLE* msquic,
                                        quic_listener_t* listener,
-                                       cbor_item_t* cbor_msg) {
+                                       cbor_item_t* cbor_msg,
+                                       size_t* out_wire_bytes) {
 
   unsigned char* cbor_data = NULL;
   size_t cbor_len = 0;
@@ -193,6 +194,10 @@ static int quic_peer_send_data_attempt(network_t* network,
   if (cbor_data == NULL || serialized == 0) {
     log_error("quic_peer_send_data: CBOR serialization failed");
     return -1;
+  }
+  /* bytes counted on the wire-attempt, not delivery */
+  if (out_wire_bytes != NULL) {
+    *out_wire_bytes = cbor_len;
   }
 
   size_t frame_len = 0;
@@ -288,8 +293,12 @@ static int quic_peer_send_data_attempt(network_t* network,
 
 #endif
 
-int quic_peer_send_data(network_t* network, peer_connection_t* peer, cbor_item_t* cbor_msg) {
+int quic_peer_send_data(network_t* network, peer_connection_t* peer,
+                        cbor_item_t* cbor_msg, size_t* out_wire_bytes) {
   if (network == NULL || peer == NULL || cbor_msg == NULL) return -1;
+  if (out_wire_bytes != NULL) {
+    *out_wire_bytes = 0;
+  }
 
 #ifdef HAS_MSQUIC
   if (peer->quic_connection == NULL) {
@@ -318,7 +327,8 @@ int quic_peer_send_data(network_t* network, peer_connection_t* peer, cbor_item_t
       platform_sleep_ms(5u * (unsigned int)attempt);
       if (peer->quic_connection == NULL) break;
     }
-    if (quic_peer_send_data_attempt(network, peer, msquic, listener, cbor_msg) == 0) {
+    if (quic_peer_send_data_attempt(network, peer, msquic, listener, cbor_msg,
+                                    out_wire_bytes) == 0) {
       offs_msquic_close();
       return 0;
     }
@@ -331,6 +341,7 @@ int quic_peer_send_data(network_t* network, peer_connection_t* peer, cbor_item_t
   (void)network;
   (void)peer;
   (void)cbor_msg;
+  (void)out_wire_bytes;
   log_error("quic_peer_send_data: no QUIC support (HAS_MSQUIC not defined)");
   return -1;
 #endif

@@ -43,9 +43,9 @@ int conn_state_send(network_t* network, peer_connection_t* peer,
     return -1;
   }
 
+  uint8_t conn_wire_type = wire_get_type(cbor_msg);
   if (network->log != NULL) {
-    uint8_t wire_type = wire_get_type(cbor_msg);
-    message_log_record(network->log, wire_type, MSG_DIRECTION_SENT,
+    message_log_record(network->log, conn_wire_type, MSG_DIRECTION_SENT,
                        &peer->remote_node_id, 0, NULL, 0,
                        &network->hebbian);
   }
@@ -64,11 +64,22 @@ int conn_state_send(network_t* network, peer_connection_t* peer,
          the persistent stream; every other message opens its own short-lived
          stream so a wedged receive channel can no longer hoard all
          subsequent frames for the peer. */
-      uint8_t conn_wire_type = wire_get_type(cbor_msg);
+      size_t wire_bytes = 0;
+      int send_result;
       if (conn_wire_type != WIRE_SALUTATION) {
-        return quic_peer_send_data(network, peer, cbor_msg);
+        send_result = quic_peer_send_data(network, peer, cbor_msg, &wire_bytes);
+      } else {
+        send_result = quic_peer_send(network, peer, cbor_msg);
       }
-      return quic_peer_send(network, peer, cbor_msg);
+      if (network->topology_metrics != NULL) {
+        /* Phase 0 churn: single tx observation point — every peer wire send
+           goes through conn_state_send. Coverage holds only while every
+           send path routes through here. Salutation stays uncounted
+           (control/auth traffic). */
+        topology_metrics_churn_tx(network->topology_metrics, conn_wire_type,
+                                  wire_bytes);
+      }
+      return send_result;
 #else
       log_error("conn_state_send: DIRECT state but no QUIC support compiled");
       return -1;
@@ -86,6 +97,11 @@ int conn_state_send(network_t* network, peer_connection_t* peer,
       if (cbor_data == NULL || serialized == 0) {
         log_error("conn_state_send: failed to serialize CBOR for relay send");
         return -1;
+      }
+
+      if (network->topology_metrics != NULL) {
+        topology_metrics_churn_tx(network->topology_metrics, conn_wire_type,
+                                  cbor_len);
       }
 
       wire_relay_send_t* relay_send = get_clear_memory(sizeof(wire_relay_send_t));
