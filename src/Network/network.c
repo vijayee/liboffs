@@ -4693,10 +4693,14 @@ static void network_handle_find_block(network_t* network, message_t* msg) {
   }
 
   /* Phase 0 churn: duplicate (origin, message_id) arrivals — observation
-     only, never consulted by routing. */
-  topology_metrics_churn_query_rx(network->topology_metrics,
-                                  &find->original_source, find->message_id,
-                                  (uint64_t)time(NULL) * 1000);
+     only, never consulted by routing. Self-originated finds (respiration
+     inhale) are skipped so the LRU only tracks remote arrivals. */
+  if (network->topology_metrics != NULL &&
+      !node_id_equals(&find->original_source, &network->authority->local_id)) {
+    topology_metrics_churn_query_rx(network->topology_metrics,
+                                    &find->original_source, find->message_id,
+                                    (uint64_t)time(NULL) * 1000);
+  }
 
   // Check local block cache first - if we have the block, answer found
   // (with bytes unless verify-only) from the CACHE_GET_RESULT handler; on a
@@ -4918,7 +4922,7 @@ static void network_find_forward(network_t* network,
           /* Phase 0 churn: hop forward — bump hops_forwarded on the open
              lookup record (observation only). */
           topology_metrics_churn_record_hop(network->topology_metrics,
-                                            &find->original_source,
+                                            &state.original_source,
                                             state.message_id);
           if (network->log != NULL) {
             message_log_record(network->log, WIRE_FIND_BLOCK, MSG_DIRECTION_FORWARDED,
