@@ -398,6 +398,20 @@ static void _network_handle_metrics_snapshot(
 
            sizeof(snap.effective_rate));
 
+    snap.churn = metrics->churn.stats;
+    size_t ring_first = (metrics->churn.ring_count > CHURN_LOOKUP_RING_CAPACITY)
+                            ? metrics->churn.ring_count - CHURN_LOOKUP_RING_CAPACITY
+                            : 0;
+    size_t ring_copy_count = 0;
+    for (size_t ring_index = ring_first; ring_index < metrics->churn.ring_count;
+         ring_index++) {
+      if (ring_copy_count >= CHURN_LOOKUP_RING_CAPACITY) break;
+      snap.churn_ring[ring_copy_count] =
+          metrics->churn.ring[ring_index % CHURN_LOOKUP_RING_CAPACITY];
+      ring_copy_count++;
+    }
+    snap.churn_ring_count = ring_copy_count;
+
   }
 
   request->metrics = snap;

@@ -19,6 +19,7 @@
 #include "peer_info.h"
 #include "rate_limit.h"
 #include "node_id.h"
+#include "topology_metrics.h"
 #include "wanted_list.h"
 #include "conn_state.h"
 #include "message_log.h"
@@ -388,6 +389,12 @@ typedef struct network_metrics_snapshot_t {
   uint64_t total_rate_limit_rejected[RPC_TYPE_COUNT];
   float avg_rate_limit_tokens[RPC_TYPE_COUNT];
   float effective_rate[RPC_TYPE_COUNT];
+  /* Phase 0 churn — counters + recent-lookups ring (ring entries in
+     chronological order: index 0 = oldest). Snapshot excludes the dup
+     LRU array; its occupancy rides in stats.dup_lru_count. */
+  churn_metrics_stats_t churn;
+  churn_lookup_record_t churn_ring[CHURN_LOOKUP_RING_CAPACITY];
+  size_t churn_ring_count;
 } network_metrics_snapshot_t;
 
 int network_metrics_snapshot_request(network_t* network, uint32_t timeout_ms,
