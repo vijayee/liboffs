@@ -1117,7 +1117,12 @@ static void network_local_find_resume(network_t* network, buffer_t* hash,
 
     case FIND_BLOCK_NOT_FOUND:
     case FIND_BLOCK_TTL_EXPIRED: {
-      // On TTL expiry, subscribe block_hash in our EABFs as negative info
+      // On TTL expiry, subscribe block_hash in our EABFs as negative info.
+      // Phase 0 churn: the origin always dispatches at ttl == FORWARD_TTL,
+      // so this arm keeps the ttl_expiries count and the CHURN_LOOKUP_TTL
+      // close correct-but-dormant here — a real upstream TTL death surfaces
+      // as a not-found. Live for remote-origin ring records in later
+      // Phase 0 slices.
       if (result == FIND_BLOCK_TTL_EXPIRED) {
         for (size_t index = 0; index < network->eabf_table.count; index++) {
           eabf_t* eabf = network->eabf_table.entries[index].eabf;
@@ -4750,7 +4755,10 @@ static void network_handle_find_block(network_t* network, message_t* msg) {
 
   /* Phase 0 churn: duplicate (origin, message_id) arrivals — observation
      only, never consulted by routing. Self-originated finds (respiration
-     inhale) are skipped so the LRU only tracks remote arrivals. */
+     inhale) are skipped so the LRU only tracks remote arrivals. The LRU is
+     fed by every remote arrival; the per-record dup_arrivals bump only
+     matches records opened on THIS node (later Phase 0 slices open
+     remote-origin records, at which point relayed-back finds land here). */
   if (network->topology_metrics != NULL &&
       !node_id_equals(&find->original_source, &network->authority->local_id)) {
     topology_metrics_churn_query_rx(network->topology_metrics,
@@ -4979,7 +4987,10 @@ static void network_find_forward(network_t* network,
         if (send_result == 0) {
           reachable_hops++;
           /* Phase 0 churn: hop forward — bump hops_forwarded on the open
-             lookup record (observation only). */
+             lookup record (observation only; matches only records this
+             node opened — forwarders of other origins' finds are dormant
+             until the later slices open remote-origin records, the global
+             find_hops_forwarded counter already covers them). */
           topology_metrics_churn_record_hop(network->topology_metrics,
                                             &state.original_source,
                                             state.message_id);
@@ -5247,11 +5258,13 @@ static void network_handle_find_block_response(network_t* network, message_t* ms
           }
           wanted_requester_list_destroy(requesters);
         }
-        topology_metrics_churn_lookup_close(network->topology_metrics,
-                                            bound_message_id,
-                                            &network->authority->local_id,
-                                            CHURN_LOOKUP_FOUND,
-                                            response->block_data_len);
+        if (bound_message_id != 0) {
+          topology_metrics_churn_lookup_close(network->topology_metrics,
+                                              bound_message_id,
+                                              &network->authority->local_id,
+                                              CHURN_LOOKUP_FOUND,
+                                              response->block_data_len);
+        }
         buffer_destroy(hash_buf);
       }
     }

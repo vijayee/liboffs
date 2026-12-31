@@ -297,7 +297,9 @@ void topology_metrics_churn_lookup_close(topology_metrics_t* metrics,
                                          churn_lookup_reason_e reason,
                                          uint64_t reply_bytes) {
   if (metrics == NULL) return;
-  if (reason < CHURN_LOOKUP_OPEN || reason > CHURN_LOOKUP_CANCELLED) return;
+  /* OPEN is never a valid close — records must terminate with a real reason
+     (allowing it would strand the record open forever). */
+  if (reason <= CHURN_LOOKUP_OPEN || reason > CHURN_LOOKUP_CANCELLED) return;
   churn_lookup_record_t* record =
       churn_find_open_record(&metrics->churn, origin_id, message_id);
   if (record == NULL) return;

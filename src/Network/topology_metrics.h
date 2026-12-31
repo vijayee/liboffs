@@ -47,7 +47,11 @@ typedef enum churn_lookup_reason_e {
 
 /* Counter-only view (also the snapshot/render struct — the dup LRU array
    and the ring array are deliberately excluded from snapshots; the LRU
-   occupancy rides in stats as dup_lru_count). */
+   occupancy rides in stats as dup_lru_count). Granularity: find_requested,
+   find_hops_forwarded, ttl_expiries, and the store/background counters are
+   ONE per event; not_found_notifies is one per notified requester;
+   block_reply_events/bytes are one per requester DELIVERY (an entry with N
+   requesters counts N events at a found branch). */
 typedef struct churn_metrics_stats_t {
   /* find */
   uint64_t find_requested;
