@@ -96,7 +96,8 @@ store_block_result_e store_block_execute(
     node_phase_e local_phase,
     const store_block_state_t* state,
     net_node_t** next_hops,
-    size_t* next_hop_count) {
+    size_t* next_hop_count,
+    churn_route_tally_t* route_out) {
   if (state == NULL || local_id == NULL || next_hops == NULL || next_hop_count == NULL) {
     return STORE_BLOCK_DECLINED;
   }
@@ -130,14 +131,24 @@ store_block_result_e store_block_execute(
             break;
           }
         }
+        if (route_out && in_path) churn_route_reject(route_out, true, false, false, false);
         if (!in_path) {
           // Skip peers already in visited bloom
           if (find_block_is_visited(state->visited_bloom, state->visited_count,
                                     peer->remote_node_id.hash)) {
+            if (route_out) churn_route_reject(route_out, true, false, false, false);
             continue;
           }
           net_node_t* peer_node = ring_set_find_by_id(rings, &peer->remote_node_id);
+          if (route_out && (peer_node == NULL ||
+                            (peer_node->flags & NET_NODE_FLAG_RENDEZVOUS))) {
+            churn_route_reject(route_out, false, false, false, false);
+          }
           if (peer_node != NULL && !(peer_node->flags & NET_NODE_FLAG_RENDEZVOUS)) {
+            if (route_out) {
+              route_out->source = CHURN_ROUTE_SOURCE_CONNMGR;
+              route_out->selected = 1;
+            }
             next_hops[0] = peer_node;
             *next_hop_count = 1;
             free(matches);
@@ -162,12 +173,20 @@ store_block_result_e store_block_execute(
 
     uint32_t hops = 0;
     bool found = eabf_check(eabf, state->block_hash, 32, &hops);
+    if (route_out && !found) churn_route_reject(route_out, false, false, false, false);
     if (!found) continue;
 
     net_node_t* peer_node = ring_set_find_by_id(rings, &entry->peer_id);
+    if (route_out && peer_node == NULL) churn_route_reject(route_out, false, false, false, false);
     if (peer_node == NULL) continue;
+    if (route_out && (peer_node->flags & NET_NODE_FLAG_RENDEZVOUS))
+      churn_route_reject(route_out, false, false, false, false);
     if (peer_node->flags & NET_NODE_FLAG_RENDEZVOUS) continue;
+    if (route_out && peer_node->phase == NODE_PHASE_EXHALE)
+      churn_route_reject(route_out, false, false, false, false);
     if (peer_node->phase == NODE_PHASE_EXHALE) continue;
+    if (route_out && peer_node->consecutive_fails >= STORE_BLOCK_MAX_FAILS)
+      churn_route_reject(route_out, false, false, false, true);
     if (peer_node->consecutive_fails >= STORE_BLOCK_MAX_FAILS) continue;
 
     // Skip peers in the path
@@ -178,9 +197,11 @@ store_block_result_e store_block_execute(
         break;
       }
     }
+    if (route_out && in_path) churn_route_reject(route_out, true, false, false, false);
     if (in_path) continue;
 
     if (find_block_is_visited(state->visited_bloom, state->visited_count, peer_node->id.hash)) {
+      if (route_out) churn_route_reject(route_out, true, false, false, false);
       continue;
     }
 
@@ -196,6 +217,10 @@ store_block_result_e store_block_execute(
   }
 
   if (gravity_candidate != NULL) {
+    if (route_out) {
+      route_out->source = CHURN_ROUTE_SOURCE_EABF;
+      route_out->selected = 1;
+    }
     next_hops[0] = gravity_candidate;
     *next_hop_count = 1;
     return STORE_BLOCK_FORWARDING;
@@ -223,12 +248,18 @@ store_block_result_e store_block_execute(
       if (node == NULL) continue;
 
       // Skip rendezvous-only nodes
+      if (route_out && (node->flags & NET_NODE_FLAG_RENDEZVOUS))
+        churn_route_reject(route_out, false, false, false, false);
       if (node->flags & NET_NODE_FLAG_RENDEZVOUS) continue;
 
       // Skip exhale-phase peers
+      if (route_out && node->phase == NODE_PHASE_EXHALE)
+        churn_route_reject(route_out, false, false, false, false);
       if (node->phase == NODE_PHASE_EXHALE) continue;
 
       // Skip peers with too many consecutive failures
+      if (route_out && node->consecutive_fails >= STORE_BLOCK_MAX_FAILS)
+        churn_route_reject(route_out, false, false, false, true);
       if (node->consecutive_fails >= STORE_BLOCK_MAX_FAILS) continue;
 
       // Skip peers in the path
@@ -239,15 +270,19 @@ store_block_result_e store_block_execute(
           break;
         }
       }
+      if (route_out && in_path) churn_route_reject(route_out, true, false, false, false);
       if (in_path) continue;
 
       // Skip peers already in visited bloom
       if (find_block_is_visited(state->visited_bloom, state->visited_count, node->id.hash)) {
+        if (route_out) churn_route_reject(route_out, true, false, false, false);
         continue;
       }
 
       // Compute composite storage score
       float score = compute_storage_score(node, RING_BETA_MS * 1000);
+      if (route_out && score < FIND_BLOCK_MIN_WEIGHT)
+        churn_route_reject(route_out, false, true, false, false);
       if (score < FIND_BLOCK_MIN_WEIGHT) continue;
 
       if (candidate_count < RING_K * RING_MAX_RINGS) {
@@ -266,8 +301,14 @@ store_block_result_e store_block_execute(
       net_node_t* node = ring->secondary.data[node_index];
       if (node == NULL) continue;
 
+      if (route_out && (node->flags & NET_NODE_FLAG_RENDEZVOUS))
+        churn_route_reject(route_out, false, false, false, false);
       if (node->flags & NET_NODE_FLAG_RENDEZVOUS) continue;
+      if (route_out && node->phase == NODE_PHASE_EXHALE)
+        churn_route_reject(route_out, false, false, false, false);
       if (node->phase == NODE_PHASE_EXHALE) continue;
+      if (route_out && node->consecutive_fails >= STORE_BLOCK_MAX_FAILS)
+        churn_route_reject(route_out, false, false, false, true);
       if (node->consecutive_fails >= STORE_BLOCK_MAX_FAILS) continue;
 
       bool in_path = false;
@@ -277,13 +318,17 @@ store_block_result_e store_block_execute(
           break;
         }
       }
+      if (route_out && in_path) churn_route_reject(route_out, true, false, false, false);
       if (in_path) continue;
 
       if (find_block_is_visited(state->visited_bloom, state->visited_count, node->id.hash)) {
+        if (route_out) churn_route_reject(route_out, true, false, false, false);
         continue;
       }
 
       float score = compute_storage_score(node, RING_BETA_MS * 1000);
+      if (route_out && score < FIND_BLOCK_MIN_WEIGHT)
+        churn_route_reject(route_out, false, true, false, false);
       if (score < FIND_BLOCK_MIN_WEIGHT) continue;
 
       if (candidate_count < RING_K * RING_MAX_RINGS) {
@@ -300,6 +345,10 @@ store_block_result_e store_block_execute(
     *next_hop_count = find_block_roulette_wheel_select(
         candidates, candidate_scores, candidate_count,
         STORE_BLOCK_FORWARD_FANOUT, next_hops);
+    if (route_out) {
+      route_out->source = CHURN_ROUTE_SOURCE_RING;
+      route_out->selected = (uint16_t)*next_hop_count;
+    }
     if (*next_hop_count > 0) {
       return STORE_BLOCK_FORWARDING;
     }

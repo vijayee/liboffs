@@ -9,6 +9,7 @@
 #include "ring_set.h"
 #include "authority.h"
 #include "connection_manager.h"
+#include "route_tally.h"
 #include <stdint.h>
 #include <stdbool.h>
 
@@ -63,6 +64,8 @@ store_block_result_e store_block_execute(
     const store_block_state_t* state,
     /* Output: selected next-hop nodes (up to FORWARD_FANOUT) */
     net_node_t** next_hops,
-    size_t* next_hop_count);
+    size_t* next_hop_count,
+    /* Observation-only: NULL-tolerant route-choice tally (rejected/selected) */
+    churn_route_tally_t* route_out);
 
 #endif // OFFS_STORE_BLOCK_H

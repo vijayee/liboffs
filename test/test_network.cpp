@@ -927,7 +927,7 @@ TEST_F(FindBlockTest, TtlExpiredReturnsTtlExpired) {
 
   find_block_result_e result = find_block_execute(
       &eabf_table, &eabf_ttl, NULL, rings, &local_id, &state,
-      next_hops, &next_hop_count, false);
+      next_hops, &next_hop_count, false, NULL);
 
   EXPECT_EQ(result, FIND_BLOCK_TTL_EXPIRED);
   EXPECT_EQ(next_hop_count, 0u);
@@ -939,7 +939,7 @@ TEST_F(FindBlockTest, NullStateReturnsNotFound) {
 
   find_block_result_e result = find_block_execute(
       &eabf_table, &eabf_ttl, NULL, rings, &local_id, NULL,
-      next_hops, &next_hop_count, false);
+      next_hops, &next_hop_count, false, NULL);
 
   EXPECT_EQ(result, FIND_BLOCK_NOT_FOUND);
 }
@@ -954,7 +954,7 @@ TEST_F(FindBlockTest, NoPeersReturnsNotFound) {
 
   find_block_result_e result = find_block_execute(
       &eabf_table, &eabf_ttl, NULL, rings, &local_id, &state,
-      next_hops, &next_hop_count, false);
+      next_hops, &next_hop_count, false, NULL);
 
   // No ring members, no EABF entries — should return NOT_FOUND
   EXPECT_EQ(result, FIND_BLOCK_NOT_FOUND);
@@ -989,7 +989,7 @@ TEST_F(FindBlockTest, ZeroWeightConnectedPeerFloodFallback) {
 
   find_block_result_e result = find_block_execute(
       &eabf_table, &eabf_ttl, &mgr, rings, &local_id, &state,
-      next_hops, &next_hop_count, false);
+      next_hops, &next_hop_count, false, NULL);
 
   /* The flood fallback must route to the live connected peer even though
      its weight is below the gate. */
@@ -1033,7 +1033,7 @@ TEST_F(FindBlockTest, ConnectedPeerWithoutRingEntryStillForwards) {
 
   find_block_result_e result = find_block_execute(
       &eabf_table, &eabf_ttl, &mgr, rings, &local_id, &state,
-      next_hops, &next_hop_count, false);
+      next_hops, &next_hop_count, false, NULL);
 
   /* The live connection alone must route the query — no ring shell needed. */
   EXPECT_EQ(result, FIND_BLOCK_FORWARDING);
@@ -1076,7 +1076,7 @@ TEST_F(FindBlockTest, WithRingMembersForwards) {
 
   find_block_result_e result = find_block_execute(
       &eabf_table, &eabf_ttl, NULL, rings, &local_id, &state,
-      next_hops, &next_hop_count, false);
+      next_hops, &next_hop_count, false, NULL);
 
   EXPECT_EQ(result, FIND_BLOCK_FORWARDING);
   EXPECT_GT(next_hop_count, 0u);
@@ -1119,7 +1119,7 @@ TEST_F(FindBlockTest, EabfGravityWellOverrides) {
 
   find_block_result_e result = find_block_execute(
       &eabf_table, &eabf_ttl, NULL, rings, &local_id, &state,
-      next_hops, &next_hop_count, false);
+      next_hops, &next_hop_count, false, NULL);
 
   EXPECT_EQ(result, FIND_BLOCK_FORWARDING);
   // Should route to node_b (gravity well) despite its lower weight
@@ -1158,7 +1158,7 @@ TEST_F(FindBlockTest, PathCycleDetection) {
 
   find_block_result_e result = find_block_execute(
       &eabf_table, &eabf_ttl, NULL, rings, &local_id, &state,
-      next_hops, &next_hop_count, false);
+      next_hops, &next_hop_count, false, NULL);
 
   // node_a is in the path so gravity well and ring candidate should be skipped
   EXPECT_EQ(result, FIND_BLOCK_NOT_FOUND);
@@ -1190,7 +1190,7 @@ TEST_F(FindBlockTest, VisitedBloomFiltersEabfGravityWell) {
   size_t next_hop_count = 0;
   find_block_result_e result = find_block_execute(
       &eabf_table, &eabf_ttl, NULL, rings, &local_id, &state,
-      next_hops, &next_hop_count, false);
+      next_hops, &next_hop_count, false, NULL);
 
   // node_a is in visited bloom so gravity well should be skipped
   EXPECT_EQ(result, FIND_BLOCK_NOT_FOUND);
@@ -1223,7 +1223,7 @@ TEST_F(FindBlockTest, VisitedBloomFiltersRingCandidates) {
   size_t next_hop_count = 0;
   find_block_result_e result = find_block_execute(
       &eabf_table, &eabf_ttl, NULL, rings, &local_id, &state,
-      next_hops, &next_hop_count, false);
+      next_hops, &next_hop_count, false, NULL);
 
   // Should forward but only to node_b (node_a is filtered by visited bloom)
   EXPECT_EQ(result, FIND_BLOCK_FORWARDING);
@@ -1262,7 +1262,7 @@ TEST_F(FindBlockTest, VisitedBloomAndPathBothFilter) {
   size_t next_hop_count = 0;
   find_block_result_e result = find_block_execute(
       &eabf_table, &eabf_ttl, NULL, rings, &local_id, &state,
-      next_hops, &next_hop_count, false);
+      next_hops, &next_hop_count, false, NULL);
 
   // Both candidates filtered (one by path, one by visited bloom)
   EXPECT_EQ(result, FIND_BLOCK_NOT_FOUND);
@@ -1299,7 +1299,7 @@ TEST_F(FindBlockTest, RelayAdmittedBelowGateNotRoutableInDefaultMode) {
 
   find_block_result_e result = find_block_execute(
       &eabf_table, &eabf_ttl, NULL, rings, &local_id, &state,
-      next_hops, &next_hop_count, /*secure_mode=*/false);
+      next_hops, &next_hop_count, /*secure_mode=*/false, NULL);
 
   // No routable candidates — relay-admitted peer is below the weight gate
   EXPECT_EQ(result, FIND_BLOCK_NOT_FOUND);
@@ -1329,7 +1329,7 @@ TEST_F(FindBlockTest, RelayAdmittedRoutableAfterEarningWeightInDefaultMode) {
 
   find_block_result_e result = find_block_execute(
       &eabf_table, &eabf_ttl, NULL, rings, &local_id, &state,
-      next_hops, &next_hop_count, /*secure_mode=*/false);
+      next_hops, &next_hop_count, /*secure_mode=*/false, NULL);
 
   // Above the weight gate — routable in default mode despite relay_verified=false
   EXPECT_EQ(result, FIND_BLOCK_FORWARDING);
@@ -1359,7 +1359,7 @@ TEST_F(FindBlockTest, RelayAdmittedNotRoutableInSecureModeEvenWithHighWeight) {
 
   find_block_result_e result = find_block_execute(
       &eabf_table, &eabf_ttl, NULL, rings, &local_id, &state,
-      next_hops, &next_hop_count, /*secure_mode=*/true);
+      next_hops, &next_hop_count, /*secure_mode=*/true, NULL);
 
   // Secure mode: identity gate excludes the unverified peer
   EXPECT_EQ(result, FIND_BLOCK_NOT_FOUND);
@@ -1389,7 +1389,7 @@ TEST_F(FindBlockTest, RelayAdmittedRoutableInSecureModeAfterVerified) {
 
   find_block_result_e result = find_block_execute(
       &eabf_table, &eabf_ttl, NULL, rings, &local_id, &state,
-      next_hops, &next_hop_count, /*secure_mode=*/true);
+      next_hops, &next_hop_count, /*secure_mode=*/true, NULL);
 
   EXPECT_EQ(result, FIND_BLOCK_FORWARDING);
   ASSERT_EQ(next_hop_count, 1u);
@@ -1490,7 +1490,7 @@ TEST_F(StoreBlockTest, NullStateReturnsDeclined) {
 
   store_block_result_e result = store_block_execute(
       &eabf_table, NULL, rings, &local_id, 0.3f, NODE_PHASE_INHALE,
-      NULL, next_hops, &next_hop_count);
+      NULL, next_hops, &next_hop_count, NULL);
 
   EXPECT_EQ(result, STORE_BLOCK_DECLINED);
 }
@@ -1505,7 +1505,7 @@ TEST_F(StoreBlockTest, MaxHopsZeroReturnsMaxHopsReached) {
 
   store_block_result_e result = store_block_execute(
       &eabf_table, NULL, rings, &local_id, 0.9f, NODE_PHASE_NEUTRAL,
-      &state, next_hops, &next_hop_count);
+      &state, next_hops, &next_hop_count, NULL);
 
   EXPECT_EQ(result, STORE_BLOCK_MAX_HOPS_REACHED);
 }
@@ -1533,7 +1533,7 @@ TEST_F(StoreBlockTest, LowCapacityAccepts) {
 
     store_block_result_e result = store_block_execute(
         &eabf_table, NULL, rings, &local_id, 0.2f, NODE_PHASE_INHALE,
-        &state, next_hops, &next_hop_count);
+        &state, next_hops, &next_hop_count, NULL);
     if (result == STORE_BLOCK_ACCEPTED) {
       accepts++;
     }
@@ -1580,7 +1580,7 @@ TEST_F(StoreBlockTest, HighCapacityForwards) {
   // High capacity (0.9) → decline locally, forward to peers with room
   store_block_result_e result = store_block_execute(
       &eabf_table, NULL, rings, &local_id, 0.9f, NODE_PHASE_NEUTRAL,
-      &state, next_hops, &next_hop_count);
+      &state, next_hops, &next_hop_count, NULL);
 
   EXPECT_EQ(result, STORE_BLOCK_FORWARDING);
   EXPECT_GT(next_hop_count, 0u);

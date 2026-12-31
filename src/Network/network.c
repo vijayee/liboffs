@@ -1097,7 +1097,8 @@ static void network_local_find_resume(network_t* network, buffer_t* hash,
       &state,
       next_hops,
       &next_hop_count,
-      network_secure_mode(network));
+      network_secure_mode(network),
+      NULL);
 
   log_info("find: execute result=%d next_hops=%zu", (int)result, next_hop_count);
 
@@ -1348,7 +1349,8 @@ static void network_handle_store_carry_result(
       local_phase,
       &state,
       next_hops,
-      &next_hop_count);
+      &next_hop_count,
+      NULL);
 
   if (forward_result == STORE_BLOCK_ACCEPTED || forward_result == STORE_BLOCK_FORWARDING) {
     for (size_t hop_idx = 0; hop_idx < next_hop_count; hop_idx++) {
@@ -4894,7 +4896,8 @@ static void network_find_forward(network_t* network,
       &state,
       next_hops,
       &next_hop_count,
-      network_secure_mode(network));
+      network_secure_mode(network),
+      NULL);
 
   switch (result) {
     case FIND_BLOCK_FOUND:
@@ -5583,7 +5586,8 @@ static void network_handle_store_block(network_t* network, message_t* msg) {
       local_phase,
       &state,
       next_hops,
-      &next_hop_count);
+      &next_hop_count,
+      NULL);
 
   switch (result) {
     case STORE_BLOCK_ACCEPTED: {

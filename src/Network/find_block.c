@@ -151,7 +151,8 @@ find_block_result_e find_block_execute(
     const find_block_state_t* state,
     node_id_t* next_hops,
     size_t* next_hop_count,
-    bool secure_mode) {
+    bool secure_mode,
+    churn_route_tally_t* route_out) {
   if (state == NULL || local_id == NULL || next_hops == NULL || next_hop_count == NULL) {
     return FIND_BLOCK_NOT_FOUND;
   }
@@ -195,11 +196,19 @@ find_block_result_e find_block_execute(
             break;
           }
         }
+        if (route_out && in_path) {
+          churn_route_reject(route_out, true, false, false, false);
+        }
         if (!in_path) {
           // Skip peers already in visited bloom
           if (find_block_is_visited(state->visited_bloom, state->visited_count,
                                     peer->remote_node_id.hash)) {
+            if (route_out) churn_route_reject(route_out, true, false, false, false);
             continue;
+          }
+          if (route_out) {
+            route_out->source = CHURN_ROUTE_SOURCE_CONNMGR;
+            route_out->selected = 1;
           }
           next_hops[0] = peer->remote_node_id;
           *next_hop_count = 1;
@@ -229,13 +238,17 @@ find_block_result_e find_block_execute(
     // Check if this peer's EABF has the block_hash
     uint32_t hops = 0;
     bool found = eabf_check(eabf, state->block_hash, 32, &hops);
+    if (route_out && !found) churn_route_reject(route_out, false, false, false, false);
     if (!found) continue;
 
     // Look up the peer node in our ring table
     net_node_t* peer_node = ring_set_find_by_id(rings, &entry->peer_id);
+    if (route_out && peer_node == NULL) churn_route_reject(route_out, false, false, false, false);
     if (peer_node == NULL) continue;
 
     // Skip rendezvous-only nodes
+    if (route_out && (peer_node->flags & NET_NODE_FLAG_RENDEZVOUS))
+      churn_route_reject(route_out, false, false, false, false);
     if (peer_node->flags & NET_NODE_FLAG_RENDEZVOUS) continue;
 
     // Skip nodes already in the path (cycle detection)
@@ -246,16 +259,20 @@ find_block_result_e find_block_execute(
         break;
       }
     }
+    if (route_out && peer_in_path) churn_route_reject(route_out, true, false, false, false);
     if (peer_in_path) continue;
 
     // Skip peers already in visited bloom
     if (find_block_is_visited(state->visited_bloom, state->visited_count,
                               entry->peer_id.hash)) {
+      if (route_out) churn_route_reject(route_out, true, false, false, false);
       continue;
     }
 
     // OFFS-272: skip ring/EABF candidates the connection manager cannot
     // resolve — the caller would fail the lookup and drop the send.
+    if (route_out && !find_block_hop_is_live(conn_mgr, &entry->peer_id))
+      churn_route_reject(route_out, false, false, false, true);
     if (!find_block_hop_is_live(conn_mgr, &entry->peer_id)) continue;
 
     // Use the peer's Hebbian weight. Peers below FIND_BLOCK_MIN_WEIGHT are
@@ -265,7 +282,11 @@ find_block_result_e find_block_execute(
     // In secure mode, additionally skip relay-admitted peers whose identity
     // has not been verified via the signed-nonce challenge.
     float weight = peer_node->weight;
+    if (route_out && weight < FIND_BLOCK_MIN_WEIGHT)
+      churn_route_reject(route_out, false, true, false, false);
     if (weight < FIND_BLOCK_MIN_WEIGHT) continue;
+    if (route_out && secure_mode && !peer_node->relay_verified)
+      churn_route_reject(route_out, false, false, true, false);
     if (secure_mode && !peer_node->relay_verified) continue;
 
     // Prefer lower hops (stronger gravity well); break ties by weight
@@ -280,6 +301,10 @@ find_block_result_e find_block_execute(
 
   if (gravity_candidate != NULL) {
     // Directed walk: forward to the peer with the strongest gravity well
+    if (route_out) {
+      route_out->source = CHURN_ROUTE_SOURCE_EABF;
+      route_out->selected = 1;
+    }
     next_hops[0] = gravity_candidate->id;
     *next_hop_count = 1;
     return FIND_BLOCK_FORWARDING;
@@ -302,6 +327,8 @@ find_block_result_e find_block_execute(
       if (node == NULL) continue;
 
       // Skip rendezvous-only nodes
+      if (route_out && (node->flags & NET_NODE_FLAG_RENDEZVOUS))
+        churn_route_reject(route_out, false, false, false, false);
       if (node->flags & NET_NODE_FLAG_RENDEZVOUS) continue;
 
       // Skip nodes already in the path
@@ -312,20 +339,28 @@ find_block_result_e find_block_execute(
           break;
         }
       }
+      if (route_out && in_path) churn_route_reject(route_out, true, false, false, false);
       if (in_path) continue;
 
       // Skip nodes already in visited bloom
       if (find_block_is_visited(state->visited_bloom, state->visited_count,
                                 node->id.hash)) {
+        if (route_out) churn_route_reject(route_out, true, false, false, false);
         continue;
       }
 
       // OFFS-272: skip candidates the connection manager cannot resolve.
+      if (route_out && !find_block_hop_is_live(conn_mgr, &node->id))
+        churn_route_reject(route_out, false, false, false, true);
       if (!find_block_hop_is_live(conn_mgr, &node->id)) continue;
 
       // Skip nodes below minimum weight
+      if (route_out && node->weight < FIND_BLOCK_MIN_WEIGHT)
+        churn_route_reject(route_out, false, true, false, false);
       if (node->weight < FIND_BLOCK_MIN_WEIGHT) continue;
       // Secure mode: skip relay-admitted peers (identity not verified)
+      if (route_out && secure_mode && !node->relay_verified)
+        churn_route_reject(route_out, false, false, true, false);
       if (secure_mode && !node->relay_verified) continue;
 
       if (candidate_count < RING_K * RING_MAX_RINGS) {
@@ -343,6 +378,8 @@ find_block_result_e find_block_execute(
       net_node_t* node = ring->secondary.data[node_index];
       if (node == NULL) continue;
 
+      if (route_out && (node->flags & NET_NODE_FLAG_RENDEZVOUS))
+        churn_route_reject(route_out, false, false, false, false);
       if (node->flags & NET_NODE_FLAG_RENDEZVOUS) continue;
 
       bool in_path = false;
@@ -352,19 +389,27 @@ find_block_result_e find_block_execute(
           break;
         }
       }
+      if (route_out && in_path) churn_route_reject(route_out, true, false, false, false);
       if (in_path) continue;
 
       // Skip nodes already in visited bloom
       if (find_block_is_visited(state->visited_bloom, state->visited_count,
                                 node->id.hash)) {
+        if (route_out) churn_route_reject(route_out, true, false, false, false);
         continue;
       }
 
       // OFFS-272: skip candidates the connection manager cannot resolve.
+      if (route_out && !find_block_hop_is_live(conn_mgr, &node->id))
+        churn_route_reject(route_out, false, false, false, true);
       if (!find_block_hop_is_live(conn_mgr, &node->id)) continue;
 
+      if (route_out && node->weight < FIND_BLOCK_MIN_WEIGHT)
+        churn_route_reject(route_out, false, true, false, false);
       if (node->weight < FIND_BLOCK_MIN_WEIGHT) continue;
       // Secure mode: skip relay-admitted peers (identity not verified)
+      if (route_out && secure_mode && !node->relay_verified)
+        churn_route_reject(route_out, false, false, true, false);
       if (secure_mode && !node->relay_verified) continue;
 
       if (candidate_count < RING_K * RING_MAX_RINGS) {
@@ -383,6 +428,10 @@ find_block_result_e find_block_execute(
         FIND_BLOCK_FORWARD_FANOUT, selected);
     for (size_t hop = 0; hop < *next_hop_count; hop++) {
       next_hops[hop] = selected[hop]->id;
+    }
+    if (route_out) {
+      route_out->source = CHURN_ROUTE_SOURCE_RING;
+      route_out->selected = (uint16_t)*next_hop_count;
     }
     if (*next_hop_count > 0) {
       return FIND_BLOCK_FORWARDING;
@@ -416,9 +465,11 @@ find_block_result_e find_block_execute(
           break;
         }
       }
+      if (route_out && in_path) churn_route_reject(route_out, true, false, false, false);
       if (in_path) continue;
       if (find_block_is_visited(state->visited_bloom, state->visited_count,
                                 peer->remote_node_id.hash)) {
+        if (route_out) churn_route_reject(route_out, true, false, false, false);
         continue;
       }
 
@@ -429,6 +480,10 @@ find_block_result_e find_block_execute(
     }
     if (flood_count > 0) {
       *next_hop_count = flood_count;
+      if (route_out) {
+        route_out->source = CHURN_ROUTE_SOURCE_FLOOD;
+        route_out->selected = (uint16_t)flood_count;
+      }
       return FIND_BLOCK_FORWARDING;
     }
   }

@@ -9,6 +9,7 @@
 #include "ring_set.h"
 #include "authority.h"
 #include "connection_manager.h"
+#include "route_tally.h"
 #include <stdint.h>
 #include <stdbool.h>
 
@@ -68,7 +69,9 @@ find_block_result_e find_block_execute(
     /* Output: selected next-hop node ids (up to FORWARD_FANOUT) */
     node_id_t* next_hops,
     size_t* next_hop_count,
-    bool secure_mode);
+    bool secure_mode,
+    /* Observation-only: NULL-tolerant route-choice tally (rejected/selected) */
+    churn_route_tally_t* route_out);
 
 // Add a block_hash to the visited bloom filter
 void find_block_add_visited(uint8_t* visited_bloom, uint16_t* visited_count,
