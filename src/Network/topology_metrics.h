@@ -64,6 +64,8 @@ typedef struct churn_metrics_stats_t {
   /* store */
   uint64_t store_requests;
   uint64_t store_acks;
+  uint64_t store_ops_started;   /* origin store fan-outs tracked in the ring */
+  uint64_t store_ops_zero_acks; /* finalized non-aborted stores with 0 acks */
   /* background */
   uint64_t seeks_sent;
   uint64_t seek_offers_rx;
@@ -92,6 +94,29 @@ typedef struct churn_lookup_record_t {
   uint8_t reason;           /* churn_lookup_reason_e */
 } churn_lookup_record_t;
 
+#define CHURN_STORE_RING_CAPACITY 32
+
+typedef enum churn_store_reason_e {
+  CHURN_STORE_OPEN = 0,            /* in-flight */
+  CHURN_STORE_COMPLETED = 1,       /* every forward slot answered */
+  CHURN_STORE_TIMEOUT = 2,         /* deadline sweep finalized the pending */
+  CHURN_STORE_NO_HOPS = 3,         /* next_hop_count == 0 at fan-out */
+  CHURN_STORE_ABORTED_NO_DATA = 4, /* carried bytes unreadable; never sent */
+} churn_store_reason_e;
+
+typedef struct churn_store_record_t {
+  uint64_t message_id;
+  uint8_t hash_prefix[8];     /* first 8 bytes of the block hash */
+  uint16_t replicas_needed;
+  uint16_t hops_sent;
+  uint16_t accepted_count;
+  uint16_t decline_count;
+  uint16_t replicas_remaining; /* pending's post-decrement value at last ack */
+  uint64_t start_time_ms;
+  uint64_t finalize_time_ms;
+  uint8_t reason;             /* churn_store_reason_e; OPEN = in-flight */
+} churn_store_record_t;
+
 typedef struct churn_metrics_t {
   churn_metrics_stats_t stats;
   /* Observation-only LRU of (origin_id, message_id): repeat arrival ->
@@ -102,6 +127,11 @@ typedef struct churn_metrics_t {
      overwrite is silent (oldest record). ring_count is monotonic. */
   churn_lookup_record_t ring[CHURN_LOOKUP_RING_CAPACITY];
   size_t ring_count;
+  /* Recent store origins ring: records written at store_ring_count %
+     capacity; overwrite is silent. Only pending-tracked (reply_to set)
+     origins and unreadable-carry aborts are recorded. */
+  churn_store_record_t store_ring[CHURN_STORE_RING_CAPACITY];
+  size_t store_ring_count;
 } churn_metrics_t;
 
 typedef struct topology_metrics_t {
@@ -167,5 +197,23 @@ void topology_metrics_churn_lookup_close(topology_metrics_t* metrics,
                                          const node_id_t* origin_id,
                                          churn_lookup_reason_e reason,
                                          uint64_t reply_bytes);
+
+/* Store lifecycle (origin-side; all on the network actor). */
+void topology_metrics_churn_store_open(topology_metrics_t* metrics,
+                                       uint64_t message_id,
+                                       const uint8_t* block_hash,
+                                       uint16_t replicas_needed,
+                                       uint16_t hops_sent,
+                                       uint64_t now_ms);
+/* Observe a store ack at the origin: bumps accepted/decline on the open
+   record and mirrors the pending's post-decrement replicas_remaining. */
+void topology_metrics_churn_store_ack(topology_metrics_t* metrics,
+                                      uint64_t message_id, uint8_t accepted,
+                                      uint16_t replicas_remaining_at_origin);
+/* Finalize a store record with a real reason (OPEN is not valid). Finalize
+   on a missing/already-closed record is a no-op. */
+void topology_metrics_churn_store_close(topology_metrics_t* metrics,
+                                        uint64_t message_id,
+                                        churn_store_reason_e reason);
 
 #endif

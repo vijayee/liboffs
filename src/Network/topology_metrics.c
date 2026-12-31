@@ -2,6 +2,7 @@
 #include "../Util/allocator.h"
 #include "wire.h"
 #include <string.h>
+#include <time.h>
 
 topology_metrics_t* topology_metrics_create(scheduler_pool_t* pool) {
   topology_metrics_t* metrics = get_clear_memory(sizeof(topology_metrics_t));
@@ -305,4 +306,83 @@ void topology_metrics_churn_lookup_close(topology_metrics_t* metrics,
   if (record == NULL) return;
   record->reason = (uint8_t)reason;
   record->reply_bytes = reply_bytes;
+}
+
+/* ---- Phase 0 churn: store lifecycle (observation-only) ---- */
+
+/* Find the open store ring record matching message_id, or NULL.
+   Only reason==OPEN records match. */
+static churn_store_record_t* churn_store_find_open_record(
+    churn_metrics_t* churn, uint64_t message_id) {
+  if (churn == NULL) return NULL;
+  size_t start = churn->store_ring_count > CHURN_STORE_RING_CAPACITY
+                     ? churn->store_ring_count - CHURN_STORE_RING_CAPACITY
+                     : 0;
+  for (size_t index = start; index < churn->store_ring_count; index++) {
+    churn_store_record_t* record =
+        &churn->store_ring[index % CHURN_STORE_RING_CAPACITY];
+    if (record->reason == CHURN_STORE_OPEN &&
+        record->message_id == message_id) {
+      return record;
+    }
+  }
+  return NULL;
+}
+
+void topology_metrics_churn_store_open(topology_metrics_t* metrics,
+                                       uint64_t message_id,
+                                       const uint8_t* block_hash,
+                                       uint16_t replicas_needed,
+                                       uint16_t hops_sent,
+                                       uint64_t now_ms) {
+  if (metrics == NULL || block_hash == NULL) return;
+  churn_metrics_t* churn = &metrics->churn;
+  if (churn_store_find_open_record(churn, message_id) != NULL) return;
+  churn_store_record_t* record =
+      &churn->store_ring[churn->store_ring_count % CHURN_STORE_RING_CAPACITY];
+  memset(record, 0, sizeof(*record));
+  record->message_id = message_id;
+  memcpy(record->hash_prefix, block_hash, sizeof(record->hash_prefix));
+  record->replicas_needed = replicas_needed;
+  record->hops_sent = hops_sent;
+  record->start_time_ms = now_ms;
+  record->reason = CHURN_STORE_OPEN;
+  churn->store_ring_count++;
+  churn->stats.store_ops_started++;
+}
+
+void topology_metrics_churn_store_ack(topology_metrics_t* metrics,
+                                      uint64_t message_id, uint8_t accepted,
+                                      uint16_t replicas_remaining_at_origin) {
+  if (metrics == NULL) return;
+  churn_store_record_t* record = churn_store_find_open_record(
+      &metrics->churn, message_id);
+  if (record == NULL) return;
+  if (accepted) {
+    record->accepted_count++;
+  } else {
+    record->decline_count++;
+  }
+  /* Mirror the pending's post-decrement replicas_remaining. */
+  record->replicas_remaining = replicas_remaining_at_origin;
+}
+
+void topology_metrics_churn_store_close(topology_metrics_t* metrics,
+                                        uint64_t message_id,
+                                        churn_store_reason_e reason) {
+  if (metrics == NULL) return;
+  /* OPEN is never a valid close — records must terminate with a real reason
+     (allowing it would strand the record open forever). */
+  if (reason <= CHURN_STORE_OPEN || reason > CHURN_STORE_ABORTED_NO_DATA) {
+    return;
+  }
+  churn_store_record_t* record = churn_store_find_open_record(
+      &metrics->churn, message_id);
+  if (record == NULL) return;
+  record->reason = (uint8_t)reason;
+  record->finalize_time_ms = (uint64_t)time(NULL) * 1000;
+  if (reason != CHURN_STORE_ABORTED_NO_DATA &&
+      record->accepted_count == 0) {
+    metrics->churn.stats.store_ops_zero_acks++;
+  }
 }

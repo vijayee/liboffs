@@ -170,4 +170,77 @@ TEST_F(ChurnMetrics, ChurnTxRxClassification) {
   EXPECT_EQ(metrics_->churn.stats.bg_rx_bytes, 300u);
 }
 
+TEST_F(ChurnMetrics, ChurnStoreLifecycleCompleted) {
+  topology_metrics_churn_store_open(metrics_, 55, block_hash, 3, 2, 100);
+  ASSERT_EQ(metrics_->churn.stats.store_ops_started, 1u);
+  ASSERT_EQ(metrics_->churn.store_ring_count, 1u);
+  size_t record_slot =
+      (metrics_->churn.store_ring_count - 1) % CHURN_STORE_RING_CAPACITY;
+  const churn_store_record_t& record =
+      metrics_->churn.store_ring[record_slot];
+  EXPECT_EQ(record.reason, CHURN_STORE_OPEN);
+  EXPECT_EQ(record.replicas_needed, 3u);
+  EXPECT_EQ(record.hops_sent, 2u);
+  EXPECT_EQ(memcmp(record.hash_prefix, block_hash, 8), 0);
+
+  topology_metrics_churn_store_ack(metrics_, 55, 1, 2);
+  EXPECT_EQ(record.accepted_count, 1u);
+  EXPECT_EQ(record.replicas_remaining, 2u);
+  topology_metrics_churn_store_ack(metrics_, 55, 0, 1);
+  EXPECT_EQ(record.decline_count, 1u);
+  EXPECT_EQ(record.replicas_remaining, 1u);
+  topology_metrics_churn_store_ack(metrics_, 55, 1, 0);
+  EXPECT_EQ(record.accepted_count, 2u);
+  EXPECT_EQ(record.replicas_remaining, 0u);
+
+  /* Re-open with the same message id while open is a no-op. */
+  size_t record_count_before = metrics_->churn.store_ring_count;
+  topology_metrics_churn_store_open(metrics_, 55, block_hash, 3, 2, 200);
+  EXPECT_EQ(metrics_->churn.store_ring_count, record_count_before);
+
+  topology_metrics_churn_store_close(metrics_, 55, CHURN_STORE_COMPLETED);
+  EXPECT_EQ(record.reason, CHURN_STORE_COMPLETED);
+  EXPECT_EQ(metrics_->churn.stats.store_ops_zero_acks, 0u);
+
+  /* Close on a closed/unknown record is a no-op. */
+  topology_metrics_churn_store_close(metrics_, 55, CHURN_STORE_TIMEOUT);
+  EXPECT_EQ(record.reason, CHURN_STORE_COMPLETED);
+  topology_metrics_churn_store_close(metrics_, 999, CHURN_STORE_TIMEOUT);
+}
+
+TEST_F(ChurnMetrics, ChurnStoreZeroAckCounter) {
+  topology_metrics_churn_store_open(metrics_, 71, block_hash, 2, 1, 100);
+  topology_metrics_churn_store_close(metrics_, 71, CHURN_STORE_TIMEOUT);
+  EXPECT_EQ(metrics_->churn.stats.store_ops_zero_acks, 1u);
+
+  topology_metrics_churn_store_open(metrics_, 72, block_hash, 2, 1, 100);
+  topology_metrics_churn_store_ack(metrics_, 72, 1, 1);
+  topology_metrics_churn_store_close(metrics_, 72, CHURN_STORE_COMPLETED);
+  EXPECT_EQ(metrics_->churn.stats.store_ops_zero_acks, 1u);
+
+  /* Aborted stores never count toward zero-acks. */
+  topology_metrics_churn_store_open(metrics_, 73, block_hash, 2, 0, 100);
+  topology_metrics_churn_store_close(metrics_, 73, CHURN_STORE_ABORTED_NO_DATA);
+  EXPECT_EQ(metrics_->churn.stats.store_ops_zero_acks, 1u);
+}
+
+TEST_F(ChurnMetrics, ChurnStoreRingOverwritesOldest) {
+  for (uint64_t lookup_index = 1;
+       lookup_index <= CHURN_STORE_RING_CAPACITY + 3; lookup_index++) {
+    topology_metrics_churn_store_open(metrics_, lookup_index, block_hash, 1, 0,
+                                      lookup_index);
+    topology_metrics_churn_store_close(metrics_, lookup_index,
+                                       CHURN_STORE_COMPLETED);
+  }
+  EXPECT_EQ(metrics_->churn.store_ring_count, CHURN_STORE_RING_CAPACITY + 3);
+  EXPECT_EQ(metrics_->churn.stats.store_ops_started,
+            CHURN_STORE_RING_CAPACITY + 3);
+  const churn_store_record_t& newest =
+      metrics_->churn
+          .store_ring[(CHURN_STORE_RING_CAPACITY + 3 - 1) %
+                      CHURN_STORE_RING_CAPACITY];
+  EXPECT_EQ(newest.message_id, CHURN_STORE_RING_CAPACITY + 3);
+  EXPECT_EQ(newest.reason, CHURN_STORE_COMPLETED);
+}
+
 }  // namespace
