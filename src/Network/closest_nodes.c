@@ -133,7 +133,8 @@ closest_nodes_result_e closest_nodes_execute(
     const wire_closest_nodes_t* query,
     net_node_t** next_hops,
     size_t* next_hop_count,
-    bool secure_mode) {
+    bool secure_mode,
+    bool* cache_short_circuit_out) {
   if (query == NULL || local_id == NULL || next_hops == NULL || next_hop_count == NULL) {
     return CLOSEST_NODES_NOT_FOUND;
   }
@@ -141,6 +142,10 @@ closest_nodes_result_e closest_nodes_execute(
   // eabf_ttl is used by the caller to set timer-based TTL on EABF subscriptions
   // after closest_nodes_execute returns CLOSEST_NODES_TTL_EXPIRED
   (void)eabf_ttl;
+
+  if (cache_short_circuit_out != NULL) {
+    *cache_short_circuit_out = false;
+  }
 
   *next_hop_count = 0;
 
@@ -157,6 +162,11 @@ closest_nodes_result_e closest_nodes_execute(
       uint32_t latency_us = (uint32_t)(cached_latency_ms * 1000.0f);
       if (closest_nodes_beta_converged(latency_us, latency_us,
                                        query->beta_numerator, query->beta_denominator)) {
+        /* Phase 0 churn: the cached RTT answered against itself, so the
+           query resolves locally without walking any peer. */
+        if (cache_short_circuit_out != NULL) {
+          *cache_short_circuit_out = true;
+        }
         return CLOSEST_NODES_FOUND;
       }
     }

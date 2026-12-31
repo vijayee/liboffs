@@ -123,6 +123,20 @@ struct ChurnCounters {
   uint64_t bg_tx_bytes = 0;
   uint64_t store_ops_started = 0;
   uint64_t store_ops_zero_acks = 0;
+  /* Phase 0 slice 3: route-choice + ring-lifecycle counters (wire order
+     matches the stats struct additions). */
+  uint64_t route_sel_connmgr = 0;
+  uint64_t route_sel_eabf = 0;
+  uint64_t route_sel_ring = 0;
+  uint64_t route_sel_flood = 0;
+  uint64_t route_rej_dedup = 0;
+  uint64_t route_rej_weight = 0;
+  uint64_t route_rej_relay = 0;
+  uint64_t route_rej_liveness = 0;
+  uint64_t route_rej_other = 0;
+  uint64_t ring_admissions_unmeasured = 0;
+  uint64_t ring_insert_dropped_full = 0;
+  uint64_t closest_cache_short_circuit = 0;
   std::vector<std::string> records;
   /* Store-lifecycle records (6 colon-separated fields). */
   std::vector<std::string> store_records;
@@ -131,7 +145,7 @@ struct ChurnCounters {
 namespace {
 
 /* Parse the CHURN_RESP line emitted by handle_churn_cmd.
-   Format: CHURN_RESP <12 pipe-separated counters>|<msg_id_hex>:<reason_char>:
+   Format: CHURN_RESP <24 pipe-separated counters>|<msg_id_hex>:<reason_char>:
    <hops>:<dups>;...|<msg_id>:<reason_char>:<acks>:<decls>:<need>:<hops>;...
    — the record lists ride after the final pipe; store records carry 6
    colon-separated fields vs 4 for lookup records. */
@@ -147,7 +161,7 @@ ChurnCounters parse_churn_response(const std::string& response_text) {
   std::istringstream fields(payload);
   std::string field;
   for (int field_index = 0;
-       field_index < 12 && std::getline(fields, field, '|'); field_index++) {
+       field_index < 24 && std::getline(fields, field, '|'); field_index++) {
     uint64_t value = strtoull(field.c_str(), nullptr, 10);
     switch (field_index) {
       case 0: counters.find_requested = value; break;
@@ -162,6 +176,18 @@ ChurnCounters parse_churn_response(const std::string& response_text) {
       case 9: counters.bg_tx_bytes = value; break;
       case 10: counters.store_ops_started = value; break;
       case 11: counters.store_ops_zero_acks = value; break;
+      case 12: counters.route_sel_connmgr = value; break;
+      case 13: counters.route_sel_eabf = value; break;
+      case 14: counters.route_sel_ring = value; break;
+      case 15: counters.route_sel_flood = value; break;
+      case 16: counters.route_rej_dedup = value; break;
+      case 17: counters.route_rej_weight = value; break;
+      case 18: counters.route_rej_relay = value; break;
+      case 19: counters.route_rej_liveness = value; break;
+      case 20: counters.route_rej_other = value; break;
+      case 21: counters.ring_admissions_unmeasured = value; break;
+      case 22: counters.ring_insert_dropped_full = value; break;
+      case 23: counters.closest_cache_short_circuit = value; break;
       default: break;
     }
   }

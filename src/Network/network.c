@@ -1056,6 +1056,11 @@ static void network_local_find_resume(network_t* network, buffer_t* hash,
   node_id_t next_hops[FIND_BLOCK_FORWARD_FANOUT];
   size_t next_hop_count = 0;
 
+  /* Phase 0 churn: route-choice tally, zeroed (source NONE) so a terminal
+     return (TTL/NOT_FOUND without a selection) aggregates nothing. */
+  churn_route_tally_t route_tally;
+  memset(&route_tally, 0, sizeof(route_tally));
+
   // Diagnostic (OFFS-254 hunt): dump the routing-relevant state for this
   // lookup — per-peer connected/conn_state conn-mgr wire, peer-EABF match,
   // and ring-table node weight/verification. Remove after the cross-peer
@@ -1098,7 +1103,10 @@ static void network_local_find_resume(network_t* network, buffer_t* hash,
       next_hops,
       &next_hop_count,
       network_secure_mode(network),
-      NULL);
+      &route_tally);
+
+  /* Phase 0 churn: route-choice aggregation (observation only). */
+  topology_metrics_churn_route_observed(network->topology_metrics, &route_tally);
 
   log_info("find: execute result=%d next_hops=%zu", (int)result, next_hop_count);
 
@@ -1340,6 +1348,11 @@ static void network_handle_store_carry_result(
   net_node_t* next_hops[STORE_BLOCK_FORWARD_FANOUT];
   size_t next_hop_count = 0;
 
+  /* Phase 0 churn: route-choice tally (ACCEPTED/DECLINED terminal results
+     leave the accumulated rejects without a selection source). */
+  churn_route_tally_t route_tally;
+  memset(&route_tally, 0, sizeof(route_tally));
+
   store_block_result_e forward_result = store_block_execute(
       &network->eabf_table,
       &network->conn_mgr,
@@ -1350,7 +1363,10 @@ static void network_handle_store_carry_result(
       &state,
       next_hops,
       &next_hop_count,
-      NULL);
+      &route_tally);
+
+  /* Phase 0 churn: route-choice aggregation (observation only). */
+  topology_metrics_churn_route_observed(network->topology_metrics, &route_tally);
 
   if (forward_result == STORE_BLOCK_ACCEPTED || forward_result == STORE_BLOCK_FORWARDING) {
     for (size_t hop_idx = 0; hop_idx < next_hop_count; hop_idx++) {
@@ -2642,7 +2658,19 @@ static void network_handle_salutation(network_t* network, message_t* msg,
       node->relay_verified = true;
       node->last_gossip_time = (uint64_t)time(NULL) * 1000;
       net_node_record_success(node);
-      ring_set_insert(network->rings, node, 0);
+      /* Phase 0 churn: ring membership observation (insert may ignore full;
+         latency is constant 0 here — salutation carries no RTT — so every
+         admission is unmeasured by construction). */
+      int insert_result = ring_set_insert(network->rings, node, 0);
+      if (insert_result == -1) {
+        if (network->topology_metrics != NULL) {
+          network->topology_metrics->churn.stats.ring_insert_dropped_full++;
+        }
+      } else if (insert_result == 0) {
+        if (network->topology_metrics != NULL) {
+          network->topology_metrics->churn.stats.ring_admissions_unmeasured++;
+        }
+      }
     }
 
     // Send immediate PingCapacity to newly connected peer
@@ -2969,10 +2997,23 @@ static void network_add_node_to_ring(network_t* network,
         node->rendv_family = PLATFORM_AF_INET6;
         memcpy(node->rendv6, v6_addr->bytes, 16);
       }
-      if (ring_set_insert(network->rings, node, latency_us) != 0) {
+      int insert_result = ring_set_insert(network->rings, node, latency_us);
+      if (insert_result != 0) {
         // Insert can fail only on a full ring; destroying is the correct
         // release (slots are fixed-size; no reclamation).
         net_node_destroy(node);
+      }
+      /* Phase 0 churn: ring membership observation (insert may ignore full;
+         latency_us is the cached RTT that fed the insert — 0 when the
+         cache held no measurement). */
+      if (insert_result == -1) {
+        if (network->topology_metrics != NULL) {
+          network->topology_metrics->churn.stats.ring_insert_dropped_full++;
+        }
+      } else if (latency_us == 0) {
+        if (network->topology_metrics != NULL) {
+          network->topology_metrics->churn.stats.ring_admissions_unmeasured++;
+        }
       }
     }
     return;
@@ -3002,10 +3043,23 @@ static void network_add_node_to_ring(network_t* network,
         node->rendv_family = PLATFORM_AF_INET6;
         memcpy(node->rendv6, v6_addr->bytes, 16);
       }
-      if (ring_set_insert(network->rings, node, 0) != 0) {
+      int insert_result = ring_set_insert(network->rings, node, 0);
+      if (insert_result != 0) {
         // Insert can fail only on a full ring; destroying is the correct
         // release (slots are fixed-size; no reclamation).
         net_node_destroy(node);
+      }
+      /* Phase 0 churn: ring membership observation (insert may ignore full;
+         latency is constant 0 here — never-probed peer — so every admission
+         is unmeasured by construction). */
+      if (insert_result == -1) {
+        if (network->topology_metrics != NULL) {
+          network->topology_metrics->churn.stats.ring_insert_dropped_full++;
+        }
+      } else if (insert_result == 0) {
+        if (network->topology_metrics != NULL) {
+          network->topology_metrics->churn.stats.ring_admissions_unmeasured++;
+        }
       }
     }
   }
@@ -4205,11 +4259,21 @@ static void network_handle_closest_nodes(network_t* network, message_t* msg) {
 
   net_node_t* next_hops[CLOSEST_NODES_FORWARD_FANOUT];
   size_t next_hop_count = 0;
+  bool cache_short_circuit = false;
 
   closest_nodes_result_e result = closest_nodes_execute(
       &network->eabf_table, &network->eabf_ttl, &network->conn_mgr,
       network->rings, network->latency_cache, &network->authority->local_id,
-      query, next_hops, &next_hop_count, network_secure_mode(network));
+      query, next_hops, &next_hop_count, network_secure_mode(network),
+      &cache_short_circuit);
+
+  /* Phase 0 churn: closest-nodes cache short-circuit observation
+     (observation only). */
+  if (cache_short_circuit) {
+    if (network->topology_metrics != NULL) {
+      network->topology_metrics->churn.stats.closest_cache_short_circuit++;
+    }
+  }
 
   switch (result) {
     case CLOSEST_NODES_FOUND: {
@@ -4577,7 +4641,8 @@ static void network_handle_local_closest_nodes(network_t* network, message_t* ms
   closest_nodes_result_e result = closest_nodes_execute(
       &network->eabf_table, &network->eabf_ttl, &network->conn_mgr,
       network->rings, network->latency_cache, &network->authority->local_id,
-      &wire_query, next_hops, &next_hop_count, network_secure_mode(network));
+      &wire_query, next_hops, &next_hop_count, network_secure_mode(network),
+      NULL);
 
   if (result == CLOSEST_NODES_FOUND) {
     // We are the closest — deliver result immediately
@@ -4778,7 +4843,21 @@ static void network_handle_find_node_response(network_t* network, message_t* msg
     uint32_t latency_us = (uint32_t)(latency_ms * 1000);
     net_node_t* node = net_node_create(&response->closest_nodes[index], 0, 0);
     if (node != NULL) {
-      ring_set_insert(network->rings, node, latency_us);
+      /* Phase 0 churn: ring membership observation (insert may ignore full;
+         latency_us is the cached RTT that fed the insert — 0 when the cache
+         held no measurement). */
+      int insert_result = ring_set_insert(network->rings, node, latency_us);
+      if (insert_result == -1) {
+        /* full-ring insert leak (pre-existing; ring-full observations:
+           ring_insert_dropped_full). */
+        if (network->topology_metrics != NULL) {
+          network->topology_metrics->churn.stats.ring_insert_dropped_full++;
+        }
+      } else if (latency_us == 0) {
+        if (network->topology_metrics != NULL) {
+          network->topology_metrics->churn.stats.ring_admissions_unmeasured++;
+        }
+      }
     }
   }
 }
@@ -4887,6 +4966,11 @@ static void network_find_forward(network_t* network,
   node_id_t next_hops[FIND_BLOCK_FORWARD_FANOUT];
   size_t next_hop_count = 0;
 
+  /* Phase 0 churn: route-choice tally, zeroed (source NONE) so a terminal
+     return (TTL/NOT_FOUND without a selection) aggregates nothing. */
+  churn_route_tally_t route_tally;
+  memset(&route_tally, 0, sizeof(route_tally));
+
   find_block_result_e result = find_block_execute(
       &network->eabf_table,
       &network->eabf_ttl,
@@ -4897,7 +4981,10 @@ static void network_find_forward(network_t* network,
       next_hops,
       &next_hop_count,
       network_secure_mode(network),
-      NULL);
+      &route_tally);
+
+  /* Phase 0 churn: route-choice aggregation (observation only). */
+  topology_metrics_churn_route_observed(network->topology_metrics, &route_tally);
 
   switch (result) {
     case FIND_BLOCK_FOUND:
@@ -5577,6 +5664,11 @@ static void network_handle_store_block(network_t* network, message_t* msg) {
   net_node_t* next_hops[STORE_BLOCK_FORWARD_FANOUT];
   size_t next_hop_count = 0;
 
+  /* Phase 0 churn: route-choice tally (ACCEPTED/DECLINED terminal results
+     leave the accumulated rejects without a selection source). */
+  churn_route_tally_t route_tally;
+  memset(&route_tally, 0, sizeof(route_tally));
+
   store_block_result_e result = store_block_execute(
       &network->eabf_table,
       &network->conn_mgr,
@@ -5587,7 +5679,10 @@ static void network_handle_store_block(network_t* network, message_t* msg) {
       &state,
       next_hops,
       &next_hop_count,
-      NULL);
+      &route_tally);
+
+  /* Phase 0 churn: route-choice aggregation (observation only). */
+  topology_metrics_churn_route_observed(network->topology_metrics, &route_tally);
 
   switch (result) {
     case STORE_BLOCK_ACCEPTED: {
@@ -8012,7 +8107,24 @@ void network_dispatch(void* state, message_t* msg) {
             if (node != NULL) {
               node->weight = 0.0f;
               node->relay_verified = false;
-              ring_set_insert(network->rings, node, 0);
+              /* Phase 0 churn: ring membership observation (insert may
+                 ignore full; latency is constant 0 here — relay admission
+                 carries no RTT — so every admission is unmeasured by
+                 construction). */
+              int insert_result = ring_set_insert(network->rings, node, 0);
+              if (insert_result == -1) {
+                /* full-ring insert leak (pre-existing; ring-full
+                   observations: ring_insert_dropped_full). */
+                if (network->topology_metrics != NULL) {
+                  network->topology_metrics->churn.stats
+                      .ring_insert_dropped_full++;
+                }
+              } else if (insert_result == 0) {
+                if (network->topology_metrics != NULL) {
+                  network->topology_metrics->churn.stats
+                      .ring_admissions_unmeasured++;
+                }
+              }
             }
           }
 

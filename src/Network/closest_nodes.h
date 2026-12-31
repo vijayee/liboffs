@@ -33,6 +33,9 @@ typedef enum closest_nodes_result_e {
 // signed-nonce challenge verifies their identity. When false (default mode),
 // relay-admitted peers are gated only by Hebbian weight (reputation). See
 // network_secure_mode() in network.h.
+// cache_short_circuit_out: optional (NULL-tolerant) flag set true when the
+// FOUND outcome came from the cached-latency vs itself beta comparison
+// (Phase 0 churn, observation only).
 closest_nodes_result_e closest_nodes_execute(
     eabf_table_t* eabf_table,
     eabf_ttl_table_t* eabf_ttl,
@@ -43,7 +46,8 @@ closest_nodes_result_e closest_nodes_execute(
     const wire_closest_nodes_t* query,
     net_node_t** next_hops,
     size_t* next_hop_count,
-    bool secure_mode);
+    bool secure_mode,
+    bool* cache_short_circuit_out);
 
 // Select ring samples for a Closest-N response
 // Walks rings from lowest latency to highest, picking one primary member per ring

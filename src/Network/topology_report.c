@@ -53,24 +53,40 @@ static cbor_item_t* churn_report_encode(const churn_metrics_stats_t* churn_stats
     "ttl_expiries",            "block_reply_events",
     "block_reply_bytes",       "store_requests",
     "store_acks",              "store_ops_started",
-    "store_ops_zero_acks",     "seeks_sent",
-    "seek_offers_rx",          "rank_sends",
-    "ping_block_rx",           "closest_nodes_rx",
-    "bg_rx_bytes",             "bg_tx_bytes"};
+    "store_ops_zero_acks",     "route_sel_connmgr",
+    "route_sel_eabf",          "route_sel_ring",
+    "route_sel_flood",         "route_rej_dedup",
+    "route_rej_weight",        "route_rej_relay",
+    "route_rej_liveness",      "route_rej_other",
+    "ring_admissions_unmeasured",
+    "ring_insert_dropped_full",
+    "closest_cache_short_circuit",
+    "seeks_sent",              "seek_offers_rx",
+    "rank_sends",              "ping_block_rx",
+    "closest_nodes_rx",        "bg_rx_bytes",
+    "bg_tx_bytes"};
   const uint64_t* churn_counter_values[] = {
     &churn_stats->find_requested,           &churn_stats->find_hops_forwarded,
     &churn_stats->duplicate_query_arrivals, &churn_stats->not_found_notifies,
     &churn_stats->ttl_expiries,             &churn_stats->block_reply_events,
     &churn_stats->block_reply_bytes,        &churn_stats->store_requests,
     &churn_stats->store_acks,               &churn_stats->store_ops_started,
-    &churn_stats->store_ops_zero_acks,      &churn_stats->seeks_sent,
-    &churn_stats->seek_offers_rx,           &churn_stats->rank_sends,
-    &churn_stats->ping_block_rx,            &churn_stats->closest_nodes_rx,
-    &churn_stats->bg_rx_bytes,              &churn_stats->bg_tx_bytes};
+    &churn_stats->store_ops_zero_acks,      &churn_stats->route_sel_connmgr,
+    &churn_stats->route_sel_eabf,           &churn_stats->route_sel_ring,
+    &churn_stats->route_sel_flood,          &churn_stats->route_rej_dedup,
+    &churn_stats->route_rej_weight,         &churn_stats->route_rej_relay,
+    &churn_stats->route_rej_liveness,       &churn_stats->route_rej_other,
+    &churn_stats->ring_admissions_unmeasured,
+    &churn_stats->ring_insert_dropped_full,
+    &churn_stats->closest_cache_short_circuit,
+    &churn_stats->seeks_sent,               &churn_stats->seek_offers_rx,
+    &churn_stats->rank_sends,               &churn_stats->ping_block_rx,
+    &churn_stats->closest_nodes_rx,         &churn_stats->bg_rx_bytes,
+    &churn_stats->bg_tx_bytes};
   size_t churn_counter_count =
     sizeof(churn_counter_keys) / sizeof(churn_counter_keys[0]);
 
-  /* 18 uint64 counters above + the dup LRU occupancy appended last. */
+  /* 30 uint64 counters above + the dup LRU occupancy appended last. */
   cbor_item_t* churn_map = cbor_new_definite_map(churn_counter_count + 1);
   for (size_t churn_index = 0; churn_index < churn_counter_count; churn_index++) {
     bool added = cbor_map_add(churn_map, (struct cbor_pair){
@@ -303,6 +319,42 @@ static void _decode_churn_map(cbor_item_t* value,
     } else if (churn_key_len == 19 &&
                strncmp(churn_key, "store_ops_zero_acks", 19) == 0) {
       metrics_out->churn.stats.store_ops_zero_acks = decoded;
+    } else if (churn_key_len == 17 &&
+               strncmp(churn_key, "route_sel_connmgr", 17) == 0) {
+      metrics_out->churn.stats.route_sel_connmgr = decoded;
+    } else if (churn_key_len == 14 &&
+               strncmp(churn_key, "route_sel_eabf", 14) == 0) {
+      metrics_out->churn.stats.route_sel_eabf = decoded;
+    } else if (churn_key_len == 14 &&
+               strncmp(churn_key, "route_sel_ring", 14) == 0) {
+      metrics_out->churn.stats.route_sel_ring = decoded;
+    } else if (churn_key_len == 15 &&
+               strncmp(churn_key, "route_sel_flood", 15) == 0) {
+      metrics_out->churn.stats.route_sel_flood = decoded;
+    } else if (churn_key_len == 15 &&
+               strncmp(churn_key, "route_rej_dedup", 15) == 0) {
+      metrics_out->churn.stats.route_rej_dedup = decoded;
+    } else if (churn_key_len == 16 &&
+               strncmp(churn_key, "route_rej_weight", 16) == 0) {
+      metrics_out->churn.stats.route_rej_weight = decoded;
+    } else if (churn_key_len == 15 &&
+               strncmp(churn_key, "route_rej_relay", 15) == 0) {
+      metrics_out->churn.stats.route_rej_relay = decoded;
+    } else if (churn_key_len == 18 &&
+               strncmp(churn_key, "route_rej_liveness", 18) == 0) {
+      metrics_out->churn.stats.route_rej_liveness = decoded;
+    } else if (churn_key_len == 15 &&
+               strncmp(churn_key, "route_rej_other", 15) == 0) {
+      metrics_out->churn.stats.route_rej_other = decoded;
+    } else if (churn_key_len == 26 &&
+               strncmp(churn_key, "ring_admissions_unmeasured", 26) == 0) {
+      metrics_out->churn.stats.ring_admissions_unmeasured = decoded;
+    } else if (churn_key_len == 24 &&
+               strncmp(churn_key, "ring_insert_dropped_full", 24) == 0) {
+      metrics_out->churn.stats.ring_insert_dropped_full = decoded;
+    } else if (churn_key_len == 27 &&
+               strncmp(churn_key, "closest_cache_short_circuit", 27) == 0) {
+      metrics_out->churn.stats.closest_cache_short_circuit = decoded;
     } else if (churn_key_len == 10 &&
                strncmp(churn_key, "seeks_sent", 10) == 0) {
       metrics_out->churn.stats.seeks_sent = decoded;

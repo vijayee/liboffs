@@ -275,6 +275,31 @@ cJSON* health_data_to_json_ex(const health_data_t* data,
                             (double)churn->store_ops_started);
     cJSON_AddNumberToObject(churn_json, "store_ops_zero_acks",
                             (double)churn->store_ops_zero_acks);
+    /* Phase 0 churn slice 3: route-choice + ring-lifecycle counters. */
+    cJSON_AddNumberToObject(churn_json, "route_sel_connmgr",
+                            (double)churn->route_sel_connmgr);
+    cJSON_AddNumberToObject(churn_json, "route_sel_eabf",
+                            (double)churn->route_sel_eabf);
+    cJSON_AddNumberToObject(churn_json, "route_sel_ring",
+                            (double)churn->route_sel_ring);
+    cJSON_AddNumberToObject(churn_json, "route_sel_flood",
+                            (double)churn->route_sel_flood);
+    cJSON_AddNumberToObject(churn_json, "route_rej_dedup",
+                            (double)churn->route_rej_dedup);
+    cJSON_AddNumberToObject(churn_json, "route_rej_weight",
+                            (double)churn->route_rej_weight);
+    cJSON_AddNumberToObject(churn_json, "route_rej_relay",
+                            (double)churn->route_rej_relay);
+    cJSON_AddNumberToObject(churn_json, "route_rej_liveness",
+                            (double)churn->route_rej_liveness);
+    cJSON_AddNumberToObject(churn_json, "route_rej_other",
+                            (double)churn->route_rej_other);
+    cJSON_AddNumberToObject(churn_json, "ring_admissions_unmeasured",
+                            (double)churn->ring_admissions_unmeasured);
+    cJSON_AddNumberToObject(churn_json, "ring_insert_dropped_full",
+                            (double)churn->ring_insert_dropped_full);
+    cJSON_AddNumberToObject(churn_json, "closest_cache_short_circuit",
+                            (double)churn->closest_cache_short_circuit);
     cJSON_AddNumberToObject(churn_json, "seeks_sent", (double)churn->seeks_sent);
     cJSON_AddNumberToObject(churn_json, "seek_offers_rx",
                             (double)churn->seek_offers_rx);

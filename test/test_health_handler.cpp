@@ -140,6 +140,8 @@ TEST(HealthHandler, CollectTopologyMetrics) {
   metrics->churn.stats.bg_rx_bytes = 700;
   metrics->churn.stats.store_ops_started = 4;
   metrics->churn.stats.store_ops_zero_acks = 2;
+  metrics->churn.stats.route_sel_ring = 6;
+  metrics->churn.stats.ring_admissions_unmeasured = 3;
 
   health_context_t ctx;
   memset(&ctx, 0, sizeof(ctx));
@@ -156,6 +158,8 @@ TEST(HealthHandler, CollectTopologyMetrics) {
   ASSERT_EQ(data.churn.bg_rx_bytes, 700u);
   ASSERT_EQ(data.churn.store_ops_started, 4u);
   ASSERT_EQ(data.churn.store_ops_zero_acks, 2u);
+  ASSERT_EQ(data.churn.route_sel_ring, 6u);
+  ASSERT_EQ(data.churn.ring_admissions_unmeasured, 3u);
   ASSERT_EQ(data.has_churn, 1u);
 
   network_destroy(network);

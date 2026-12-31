@@ -4178,7 +4178,7 @@ TEST_F(ClosestNodesExecuteTest, SelfIsTarget) {
 
   closest_nodes_result_e result = closest_nodes_execute(
       &eabf_table, &eabf_ttl, NULL, rings, latency_cache, &local_id,
-      &query, next_hops, &next_hop_count, false);
+      &query, next_hops, &next_hop_count, false, NULL);
 
   EXPECT_EQ(result, CLOSEST_NODES_FOUND);
   EXPECT_EQ(next_hop_count, 0u);
@@ -4195,7 +4195,7 @@ TEST_F(ClosestNodesExecuteTest, TTLExpired) {
 
   closest_nodes_result_e result = closest_nodes_execute(
       &eabf_table, &eabf_ttl, NULL, rings, latency_cache, &local_id,
-      &query, next_hops, &next_hop_count, false);
+      &query, next_hops, &next_hop_count, false, NULL);
 
   EXPECT_EQ(result, CLOSEST_NODES_TTL_EXPIRED);
 }
@@ -4213,7 +4213,7 @@ TEST_F(ClosestNodesExecuteTest, NoCandidatesReturnsNotFound) {
 
   closest_nodes_result_e result = closest_nodes_execute(
       &eabf_table, &eabf_ttl, NULL, rings, latency_cache, &local_id,
-      &query, next_hops, &next_hop_count, false);
+      &query, next_hops, &next_hop_count, false, NULL);
 
   EXPECT_EQ(result, CLOSEST_NODES_NOT_FOUND);
 }
@@ -4241,7 +4241,7 @@ TEST_F(ClosestNodesExecuteTest, BetaConvergenceWhenLatencyCached) {
 
   closest_nodes_result_e result = closest_nodes_execute(
       &eabf_table, &eabf_ttl, NULL, rings, latency_cache, &local_id,
-      &query, next_hops, &next_hop_count, false);
+      &query, next_hops, &next_hop_count, false, NULL);
 
   // Not converged, and no ring candidates, so NOT_FOUND
   EXPECT_EQ(result, CLOSEST_NODES_NOT_FOUND);
@@ -4269,7 +4269,7 @@ TEST_F(ClosestNodesExecuteTest, BetaConvergenceWithTightRatio) {
 
   closest_nodes_result_e result = closest_nodes_execute(
       &eabf_table, &eabf_ttl, NULL, rings, latency_cache, &local_id,
-      &query, next_hops, &next_hop_count, false);
+      &query, next_hops, &next_hop_count, false, NULL);
 
   EXPECT_EQ(result, CLOSEST_NODES_FOUND);
 }

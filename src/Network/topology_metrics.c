@@ -308,6 +308,34 @@ void topology_metrics_churn_lookup_close(topology_metrics_t* metrics,
   record->reply_bytes = reply_bytes;
 }
 
+/* ---- Phase 0 churn slice 3: route-choice aggregation (observation) ---- */
+
+void topology_metrics_churn_route_observed(topology_metrics_t* metrics,
+                                           const churn_route_tally_t* route) {
+  if (metrics == NULL || route == NULL) return;
+  switch (route->source) {
+    case CHURN_ROUTE_SOURCE_CONNMGR:
+      metrics->churn.stats.route_sel_connmgr += route->selected;
+      break;
+    case CHURN_ROUTE_SOURCE_EABF:
+      metrics->churn.stats.route_sel_eabf += route->selected;
+      break;
+    case CHURN_ROUTE_SOURCE_RING:
+      metrics->churn.stats.route_sel_ring += route->selected;
+      break;
+    case CHURN_ROUTE_SOURCE_FLOOD:
+      metrics->churn.stats.route_sel_flood += route->selected;
+      break;
+    default:
+      break;
+  }
+  metrics->churn.stats.route_rej_dedup += route->rejects_dedup;
+  metrics->churn.stats.route_rej_weight += route->rejects_weight;
+  metrics->churn.stats.route_rej_relay += route->rejects_relay;
+  metrics->churn.stats.route_rej_liveness += route->rejects_liveness;
+  metrics->churn.stats.route_rej_other += route->rejects_other;
+}
+
 /* ---- Phase 0 churn: store lifecycle (observation-only) ---- */
 
 /* Find the open store ring record matching message_id, or NULL.

@@ -10,6 +10,7 @@
 #include "node_id.h"
 #include "rate_limit.h"
 #include "wire.h"
+#include "route_tally.h"
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -66,6 +67,19 @@ typedef struct churn_metrics_stats_t {
   uint64_t store_acks;
   uint64_t store_ops_started;   /* origin store fan-outs tracked in the ring */
   uint64_t store_ops_zero_acks; /* finalized non-aborted stores with 0 acks */
+  /* route choice (Phase 0 slice 3) — each counter is ONE per event */
+  uint64_t route_sel_connmgr;
+  uint64_t route_sel_eabf;
+  uint64_t route_sel_ring;
+  uint64_t route_sel_flood;
+  uint64_t route_rej_dedup;
+  uint64_t route_rej_weight;
+  uint64_t route_rej_relay;
+  uint64_t route_rej_liveness;
+  uint64_t route_rej_other;
+  uint64_t ring_admissions_unmeasured;
+  uint64_t ring_insert_dropped_full;
+  uint64_t closest_cache_short_circuit;
   /* background */
   uint64_t seeks_sent;
   uint64_t seek_offers_rx;
@@ -197,6 +211,14 @@ void topology_metrics_churn_lookup_close(topology_metrics_t* metrics,
                                          const node_id_t* origin_id,
                                          churn_lookup_reason_e reason,
                                          uint64_t reply_bytes);
+
+/* Aggregate one route-choice tally (Phase 0 slice 3, observation only):
+   increments the 4 route_sel_* counters by the tally's selection source
+   and the 5 route_rej_* counters from its reject fields. Both arguments
+   NULL-tolerant; run on the network actor right after find/store execute
+   returns. */
+void topology_metrics_churn_route_observed(topology_metrics_t* metrics,
+                                           const churn_route_tally_t* route);
 
 /* Store lifecycle (origin-side; all on the network actor). */
 void topology_metrics_churn_store_open(topology_metrics_t* metrics,

@@ -837,7 +837,11 @@ static void handle_ring_cmd(int client_fd) {
    CHURN_RESP <find_requested>|<find_hops_forwarded>|<duplicate_query_arrivals>|
    <store_requests>|<store_acks>|<ttl_expiries>|<not_found_notifies>|
    <block_reply_events>|<bg_rx_bytes>|<bg_tx_bytes>|<store_ops_started>|
-   <store_ops_zero_acks>|<lookup_records>|<store_records>
+   <store_ops_zero_acks>|<route_sel_connmgr>|<route_sel_eabf>|
+   <route_sel_ring>|<route_sel_flood>|<route_rej_dedup>|<route_rej_weight>|
+   <route_rej_relay>|<route_rej_liveness>|<route_rej_other>|
+   <ring_admissions_unmeasured>|<ring_insert_dropped_full>|
+   <closest_cache_short_circuit>|<lookup_records>|<store_records>
    with lookup records <msg_id>:<reason_char>:<hops>:<dups>; and store
    records <msg_id>:<reason_char>:<acks>:<decls>:<need>:<hops>; appended
    newest last. Lookup reason chars O/F/N/T/D/C; store reason chars
@@ -856,7 +860,8 @@ static void handle_churn_cmd(int client_fd) {
   char response[8192];
   int offset = snprintf(response, sizeof(response),
                         "%s %llu|%llu|%llu|%llu|%llu|%llu|%llu|%llu|%llu|%llu|"
-                        "%llu|%llu|",
+                        "%llu|%llu|%llu|%llu|%llu|%llu|%llu|%llu|%llu|%llu|"
+                        "%llu|%llu|%llu|%llu|",
                         CTRL_RESP_CHURN,
                         (unsigned long long)churn->stats.find_requested,
                         (unsigned long long)churn->stats.find_hops_forwarded,
@@ -869,7 +874,19 @@ static void handle_churn_cmd(int client_fd) {
                         (unsigned long long)churn->stats.bg_rx_bytes,
                         (unsigned long long)churn->stats.bg_tx_bytes,
                         (unsigned long long)churn->stats.store_ops_started,
-                        (unsigned long long)churn->stats.store_ops_zero_acks);
+                        (unsigned long long)churn->stats.store_ops_zero_acks,
+                        (unsigned long long)churn->stats.route_sel_connmgr,
+                        (unsigned long long)churn->stats.route_sel_eabf,
+                        (unsigned long long)churn->stats.route_sel_ring,
+                        (unsigned long long)churn->stats.route_sel_flood,
+                        (unsigned long long)churn->stats.route_rej_dedup,
+                        (unsigned long long)churn->stats.route_rej_weight,
+                        (unsigned long long)churn->stats.route_rej_relay,
+                        (unsigned long long)churn->stats.route_rej_liveness,
+                        (unsigned long long)churn->stats.route_rej_other,
+                        (unsigned long long)churn->stats.ring_admissions_unmeasured,
+                        (unsigned long long)churn->stats.ring_insert_dropped_full,
+                        (unsigned long long)churn->stats.closest_cache_short_circuit);
   if (offset < 0) {
     send_response(client_fd, CTRL_RESP_ERROR " churn format failed");
     return;
