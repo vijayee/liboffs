@@ -6350,6 +6350,9 @@ static void network_handle_recall_accept(network_t* network, message_t* msg) {
       conn_state_send(network, peer, cbor);
       cbor_decref(&cbor);
     }
+    /* The carry was served directly, so the hash was never appended: the
+       local buffer's reference is ours to release. */
+    buffer_destroy(hash_buf);
   } else {
     size_t pending_index = network_cache_pending_append(
         network, hash_buf, NETWORK_CACHE_PENDING_RECALL_SERVE);
