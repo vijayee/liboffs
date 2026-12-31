@@ -1161,6 +1161,11 @@ static void network_local_find_resume(network_t* network, buffer_t* hash,
                               : -1;
         if (send_result == 0) {
           reachable_hops++;
+          /* Phase 0 churn: the origin's own forward — bump hops_forwarded
+             on the open lookup record (observation only). */
+          topology_metrics_churn_record_hop(network->topology_metrics,
+                                            &state.original_source,
+                                            state.message_id);
           if (network->log != NULL) {
             message_log_record(network->log, WIRE_FIND_BLOCK, MSG_DIRECTION_FORWARDED,
                                &next_hops[hop], state.message_id, state.block_hash,
@@ -4687,6 +4692,12 @@ static void network_handle_find_block(network_t* network, message_t* msg) {
                        0, &network->hebbian);
   }
 
+  /* Phase 0 churn: duplicate (origin, message_id) arrivals — observation
+     only, never consulted by routing. */
+  topology_metrics_churn_query_rx(network->topology_metrics,
+                                  &find->original_source, find->message_id,
+                                  (uint64_t)time(NULL) * 1000);
+
   // Check local block cache first - if we have the block, answer found
   // (with bytes unless verify-only) from the CACHE_GET_RESULT handler; on a
   // miss (never indexed) the find's forward search resumes there.
@@ -4904,6 +4915,11 @@ static void network_find_forward(network_t* network,
                               : -1;
         if (send_result == 0) {
           reachable_hops++;
+          /* Phase 0 churn: hop forward — bump hops_forwarded on the open
+             lookup record (observation only). */
+          topology_metrics_churn_record_hop(network->topology_metrics,
+                                            &find->original_source,
+                                            state.message_id);
           if (network->log != NULL) {
             message_log_record(network->log, WIRE_FIND_BLOCK, MSG_DIRECTION_FORWARDED,
                                &next_hops[hop], state.message_id, state.block_hash,
@@ -7016,6 +7032,10 @@ void network_dispatch(void* state, message_t* msg) {
         break;
       }
       uint8_t type = wire_get_type(wire_msg);
+      /* Phase 0 churn: observe every decoded wire arrival (bytes = raw
+         payload length) before auth/rate-limit filtering. */
+      topology_metrics_churn_rx(network->topology_metrics, type,
+                                quic_data->length);
       // Drop non-salutation messages from unauthenticated QUIC connections
       if (type != WIRE_SALUTATION &&
           pending_quic_find(network, quic_data->quic_connection) != NULL) {
@@ -7782,6 +7802,9 @@ void network_dispatch(void* state, message_t* msg) {
         }
 
         uint8_t type = wire_get_type(wire_msg);
+        /* Phase 0 churn: observe every relayed wire arrival. */
+        topology_metrics_churn_rx(network->topology_metrics, type,
+                                  relay_payload->payload_len);
         // Inbound rate limiting for relayed messages — enforce before dispatch.
         // Key the bucket on the relay endpoint id (the stable connection
         // identity), NOT the wire sender_id (which is spoofable on the relay
