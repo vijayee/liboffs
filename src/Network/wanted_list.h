@@ -61,10 +61,12 @@ typedef struct wanted_list_t {
    the callback may REFERENCE it to keep it alive beyond the callback — the
    sweep calls buffer_destroy(entry->hash) after the callback returns, so a
    REFERENCE bumps the refcount and the sweep's buffer_destroy decrements it
-   (net +1 for the callback's result). See audit #5/#9. */
+   (net +1 for the callback's result). See audit #5/#9. `message_id` is the
+   entry's bound request nonce (0 if unset) — the deadline sweep closes the
+   lookup's churn ring record with it. */
 typedef void (*wanted_list_sweep_cb)(buffer_t* hash,
                                      wanted_requester_t* requesters,
-                                     void* user_data);
+                                     uint64_t message_id, void* user_data);
 
 wanted_list_t* wanted_list_create(void);
 void wanted_list_destroy(wanted_list_t* wl);

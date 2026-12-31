@@ -1009,6 +1009,13 @@ static void network_local_find_resume(network_t* network, buffer_t* hash,
   state.ttl = FORWARD_TTL;
   state.start_time_ms = now_ts;
   state.verify_only = verify_only;
+  /* Phase 0 churn: open the recent-lookup ring record for this origin.
+     The wanted-entry dedup branch above never reaches this (existing
+     entry -> requester appended, no new lookup). */
+  topology_metrics_churn_lookup_open(network->topology_metrics,
+                                     state.message_id,
+                                     &network->authority->local_id,
+                                     state.block_hash, now_ts);
   memcpy(&state.original_source, &network->authority->local_id, sizeof(node_id_t));
   /* Mark ORIGIN visited: a supplier must never route a find back to the
      requester that asked for it - for a verify-only (exhale shed) find
@@ -1085,6 +1092,10 @@ static void network_local_find_resume(network_t* network, buffer_t* hash,
         }
         wanted_requester_list_destroy(requesters);
       }
+      topology_metrics_churn_lookup_close(network->topology_metrics,
+                                          state.message_id,
+                                          &network->authority->local_id,
+                                          CHURN_LOOKUP_FOUND, 0);
       break;
     }
 
@@ -1097,6 +1108,9 @@ static void network_local_find_resume(network_t* network, buffer_t* hash,
           if (eabf != NULL) {
             eabf_subscribe(eabf, state.block_hash, 32);
           }
+        }
+        if (network->topology_metrics != NULL) {
+          network->topology_metrics->churn.stats.ttl_expiries++;
         }
       }
 
@@ -1114,10 +1128,20 @@ static void network_local_find_resume(network_t* network, buffer_t* hash,
           fb_msg.payload = fb_result;
           fb_msg.payload_destroy = network_find_block_result_destroy;
           actor_send_priority(req->actor, &fb_msg);
+          if (network->topology_metrics != NULL) {
+            network->topology_metrics->churn.stats.not_found_notifies++;
+          }
           req = req->next;
         }
         wanted_requester_list_destroy(requesters);
       }
+      topology_metrics_churn_lookup_close(network->topology_metrics,
+                                          state.message_id,
+                                          &network->authority->local_id,
+                                          (result == FIND_BLOCK_TTL_EXPIRED)
+                                              ? CHURN_LOOKUP_TTL
+                                              : CHURN_LOOKUP_NOT_FOUND,
+                                          0);
       break;
     }
 
@@ -1209,10 +1233,17 @@ static void network_local_find_resume(network_t* network, buffer_t* hash,
             fb_msg.payload = fb_result;
             fb_msg.payload_destroy = network_find_block_result_destroy;
             actor_send_priority(req->actor, &fb_msg);
+            if (network->topology_metrics != NULL) {
+              network->topology_metrics->churn.stats.not_found_notifies++;
+            }
             free(req);
             req = next;
           }
         }
+        topology_metrics_churn_lookup_close(network->topology_metrics,
+                                            state.message_id,
+                                            &network->authority->local_id,
+                                            CHURN_LOOKUP_NOT_FOUND, 0);
         break;
       }
 
@@ -2934,7 +2965,9 @@ static void network_add_node_to_ring(network_t* network,
 // (net +1 for the result). See audit #5/#9.
 static void network_wanted_list_timeout_cb(buffer_t* hash,
                                             wanted_requester_t* requesters,
+                                            uint64_t message_id,
                                             void* user_data) {
+  network_t* network = (network_t*)user_data;
   wanted_requester_t* req = requesters;
   while (req != NULL) {
     network_find_block_result_payload_t* result =
@@ -2948,13 +2981,20 @@ static void network_wanted_list_timeout_cb(buffer_t* hash,
       result_msg.payload = result;
       result_msg.payload_destroy = network_find_block_result_destroy;
       actor_send_priority(req->actor, &result_msg);
+      if (network != NULL && network->topology_metrics != NULL) {
+        network->topology_metrics->churn.stats.not_found_notifies++;
+      }
     }
     req = req->next;
+  }
+  if (network != NULL && network->topology_metrics != NULL) {
+    topology_metrics_churn_lookup_close(
+        network->topology_metrics, message_id,
+        &network->authority->local_id, CHURN_LOOKUP_DEADLINE, 0);
   }
   /* Releases the requester nodes AND the requester stream references they
      own (wanted_requester_list_destroy routes through the owner release). */
   wanted_requester_list_destroy(requesters);
-  (void)user_data;
 }
 
 // --- Relay signed-nonce challenge table (audit #8 relay; tier-5b) ---
@@ -4806,6 +4846,9 @@ static void network_find_forward(network_t* network,
             eabf_subscribe(eabf, state.block_hash, 32);
           }
         }
+        if (network->topology_metrics != NULL) {
+          network->topology_metrics->churn.stats.ttl_expiries++;
+        }
       }
 
       // Failed FindBlock: insert block_hash into requesting peer's EABF at level 0.
@@ -5071,6 +5114,14 @@ static void network_handle_find_block_response(network_t* network, message_t* ms
           cbor_item_t* cbor = wire_find_block_response_encode(response);
           conn_state_send(network, relay_peer, cbor);
           cbor_decref(&cbor);
+          /* Phase 0 churn: the relayed response carries the block bytes —
+             count the delivered reply (observation only). */
+          if (network->topology_metrics != NULL &&
+              response->block_data != NULL) {
+            network->topology_metrics->churn.stats.block_reply_events++;
+            network->topology_metrics->churn.stats.block_reply_bytes +=
+                response->block_data_len;
+          }
           if (network->log != NULL) {
             message_log_record(network->log, WIRE_FIND_BLOCK_RESPONSE, MSG_DIRECTION_FORWARDED,
                                predecessor, response->message_id, response->block_hash,
@@ -5147,6 +5198,15 @@ static void network_handle_find_block_response(network_t* network, message_t* ms
     {
       buffer_t* hash_buf = buffer_create_from_pointer_copy(response->block_hash, 32);
       if (hash_buf != NULL) {
+        /* Phase 0 churn: the wanted entry (about to be removed below) holds
+           the request nonce the ring record was opened with — probe it
+           BEFORE the remove so the close keys on the same (origin,
+           message_id). Fall back to the response's message_id. */
+        wanted_entry_t* wanted_probe = wanted_list_get(network->wanted_list, hash_buf);
+        uint64_t bound_message_id =
+            (wanted_probe != NULL && wanted_probe->message_id != 0)
+                ? wanted_probe->message_id
+                : response->message_id;
         wanted_requester_t* requesters = wanted_list_remove(network->wanted_list, hash_buf);
         if (requesters != NULL) {
           wanted_requester_t* req = requesters;
@@ -5161,10 +5221,20 @@ static void network_handle_find_block_response(network_t* network, message_t* ms
             result_msg.payload = result;
             result_msg.payload_destroy = network_find_block_result_destroy;
             actor_send_priority(req->actor, &result_msg);
+            if (network->topology_metrics != NULL) {
+              network->topology_metrics->churn.stats.block_reply_events++;
+              network->topology_metrics->churn.stats.block_reply_bytes +=
+                  response->block_data_len;
+            }
             req = req->next;
           }
           wanted_requester_list_destroy(requesters);
         }
+        topology_metrics_churn_lookup_close(network->topology_metrics,
+                                            bound_message_id,
+                                            &network->authority->local_id,
+                                            CHURN_LOOKUP_FOUND,
+                                            response->block_data_len);
         buffer_destroy(hash_buf);
       }
     }
@@ -5235,6 +5305,9 @@ static void network_handle_find_block_response(network_t* network, message_t* ms
             // but the forwarding case didn't set it — defensively), the
             // first not-found fails immediately, matching the old behavior.
             if (entry->not_found_count >= entry->fanout_count) {
+              /* Phase 0 churn: capture the bound nonce BEFORE the remove —
+                 wanted_list_remove frees the entry struct. */
+              uint64_t bound_message_id = entry->message_id;
               wanted_requester_t* requesters = wanted_list_remove(network->wanted_list, hash_buf);
               if (requesters != NULL) {
                 wanted_requester_t* req = requesters;
@@ -5249,9 +5322,20 @@ static void network_handle_find_block_response(network_t* network, message_t* ms
                   result_msg.payload = result;
                   result_msg.payload_destroy = network_find_block_result_destroy;
                   actor_send_priority(req->actor, &result_msg);
+                  if (network->topology_metrics != NULL) {
+                    network->topology_metrics->churn.stats.not_found_notifies++;
+                  }
                   free(req);
                   req = next;
                 }
+              }
+              /* Phase 0 churn: the search failed out at the origin — close
+                 the ring record. Only valid when the entry carries a bound
+                 nonce (0 = unset, no record was opened against it). */
+              if (bound_message_id != 0) {
+                topology_metrics_churn_lookup_close(
+                    network->topology_metrics, bound_message_id,
+                    &network->authority->local_id, CHURN_LOOKUP_NOT_FOUND, 0);
               }
             }
           }
@@ -5540,6 +5624,12 @@ static void network_handle_store_block(network_t* network, message_t* msg) {
       {
         buffer_t* hash_buf = buffer_create_from_pointer_copy(store->block_hash, 32);
         if (hash_buf != NULL) {
+          /* Phase 0 churn: probe the wanted entry (about to be removed
+             below) for the bound request nonce — the close keys on it; 0
+             (unset) means no ring record was opened, so skip the close. */
+          wanted_entry_t* wanted_probe = wanted_list_get(network->wanted_list, hash_buf);
+          uint64_t bound_message_id =
+              (wanted_probe != NULL) ? wanted_probe->message_id : 0;
           wanted_requester_t* requesters = wanted_list_remove(network->wanted_list, hash_buf);
           if (requesters != NULL) {
             wanted_requester_t* req = requesters;
@@ -5554,9 +5644,21 @@ static void network_handle_store_block(network_t* network, message_t* msg) {
               result_msg.payload = result;
               result_msg.payload_destroy = network_find_block_result_destroy;
               actor_send_priority(req->actor, &result_msg);
+              if (network->topology_metrics != NULL) {
+                network->topology_metrics->churn.stats.block_reply_events++;
+                network->topology_metrics->churn.stats.block_reply_bytes +=
+                    store->block_data_len;
+              }
               req = req->next;
             }
             wanted_requester_list_destroy(requesters);
+          }
+          if (bound_message_id != 0) {
+            topology_metrics_churn_lookup_close(network->topology_metrics,
+                                                bound_message_id,
+                                                &network->authority->local_id,
+                                                CHURN_LOOKUP_FOUND,
+                                                store->block_data_len);
           }
           buffer_destroy(hash_buf);
         }
@@ -6239,6 +6341,12 @@ static void network_handle_recall_accept(network_t* network, message_t* msg) {
   {
     buffer_t* hash_buf = buffer_create_from_pointer_copy(accept->block_hash, 32);
     if (hash_buf != NULL) {
+      /* Phase 0 churn: probe the wanted entry (about to be removed below)
+         for the bound request nonce — the close keys on it; 0 (unset)
+         means no ring record was opened, so skip the close. */
+      wanted_entry_t* wanted_probe = wanted_list_get(network->wanted_list, hash_buf);
+      uint64_t bound_message_id =
+          (wanted_probe != NULL) ? wanted_probe->message_id : 0;
       wanted_requester_t* requesters = wanted_list_remove(network->wanted_list, hash_buf);
       if (requesters != NULL) {
         wanted_requester_t* req = requesters;
@@ -6253,9 +6361,21 @@ static void network_handle_recall_accept(network_t* network, message_t* msg) {
           result_msg.payload = result;
           result_msg.payload_destroy = network_find_block_result_destroy;
           actor_send_priority(req->actor, &result_msg);
+          if (network->topology_metrics != NULL) {
+            network->topology_metrics->churn.stats.block_reply_events++;
+            network->topology_metrics->churn.stats.block_reply_bytes +=
+                accept->block_data_len;
+          }
           req = req->next;
         }
         wanted_requester_list_destroy(requesters);
+      }
+      if (bound_message_id != 0) {
+        topology_metrics_churn_lookup_close(network->topology_metrics,
+                                            bound_message_id,
+                                            &network->authority->local_id,
+                                            CHURN_LOOKUP_FOUND,
+                                            accept->block_data_len);
       }
       buffer_destroy(hash_buf);
     }
@@ -7585,6 +7705,22 @@ void network_dispatch(void* state, message_t* msg) {
       network_local_find_cancel_payload_t* cancel =
           (network_local_find_cancel_payload_t*)msg->payload;
       if (cancel != NULL && cancel->requester != NULL) {
+        /* Phase 0 churn: entries whose ONLY requester is the dying actor
+           are about to be dropped un-notified — close their ring record
+           (observation-only). */
+        if (network->topology_metrics != NULL && network->wanted_list != NULL) {
+          for (wanted_entry_t* entry = network->wanted_list->entries;
+               entry != NULL; entry = entry->next) {
+            if (entry->message_id == 0 || entry->requesters == NULL ||
+                entry->requesters->next != NULL ||
+                entry->requesters->actor != cancel->requester) {
+              continue;
+            }
+            topology_metrics_churn_lookup_close(
+                network->topology_metrics, entry->message_id,
+                &network->authority->local_id, CHURN_LOOKUP_CANCELLED, 0);
+          }
+        }
         wanted_list_prune_requester(network->wanted_list, cancel->requester);
         network_cache_pending_prune_requester(network, cancel->requester);
       }

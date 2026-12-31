@@ -131,7 +131,7 @@ size_t wanted_list_sweep(wanted_list_t* wl, uint64_t now_ms,
       *current = entry->next;
       wl->entry_count--;
       if (cb != NULL) {
-        cb(entry->hash, entry->requesters, user_data);
+        cb(entry->hash, entry->requesters, entry->message_id, user_data);
       } else {
         /* No callback — free the requesters ourselves (caller opted out). */
         wanted_requester_list_destroy(entry->requesters);

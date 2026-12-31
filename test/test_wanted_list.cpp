@@ -174,14 +174,16 @@ namespace {
 struct SweepCapture {
   buffer_t* hash;
   wanted_requester_t* requesters;
+  uint64_t message_id;
 };
 
 static void capture_expired_cb(buffer_t* hash, wanted_requester_t* requesters,
-                                void* user_data) {
+                                uint64_t message_id, void* user_data) {
   auto* captures = static_cast<std::vector<SweepCapture>*>(user_data);
   SweepCapture cap;
   cap.hash = (hash != NULL) ? REFERENCE(hash, buffer_t) : NULL;
   cap.requesters = requesters;
+  cap.message_id = message_id;
   captures->push_back(cap);
 }
 
