@@ -13,7 +13,8 @@ namespace {
 
 void fill_node_id(node_id_t* id, const char* hex16) {
   memset(id, 0, sizeof(*id));
-  for (int nibble_index = 0; nibble_index < 16; nibble_index++) {
+  for (int nibble_index = 0; hex16[nibble_index] != '\0' && nibble_index < 64;
+       nibble_index++) {
     char nibble = hex16[nibble_index];
     uint8_t value = (nibble >= '0' && nibble <= '9') ? static_cast<uint8_t>(nibble - '0')
                                                      : static_cast<uint8_t>(nibble - 'a' + 10);
@@ -47,7 +48,8 @@ TEST_F(ChurnMetrics, ChurnLookupOpenAndClose) {
   EXPECT_EQ(record.reason, CHURN_LOOKUP_OPEN);
   EXPECT_EQ(record.hops_forwarded, 0u);
   EXPECT_EQ(record.start_time_ms, 1000u);
-  EXPECT_EQ(memcmp(record.hash_prefix, block_hash, 8), 0);
+  EXPECT_EQ(memcmp(record.hash_prefix, block_hash, sizeof(record.hash_prefix)),
+            0);
 
   topology_metrics_churn_record_hop(metrics_, &origin, 7);
   EXPECT_EQ(record.hops_forwarded, 1u);
@@ -63,6 +65,20 @@ TEST_F(ChurnMetrics, ChurnLookupOpenAndClose) {
   EXPECT_EQ(record.reason, CHURN_LOOKUP_FOUND);
   topology_metrics_churn_lookup_close(metrics_, 99, &origin,
                                       CHURN_LOOKUP_FOUND, 0);
+}
+
+TEST_F(ChurnMetrics, ChurnLookupOpenDedupsOnStillOpenRecord) {
+  node_id_t origin;
+  fill_node_id(&origin, "ded0000000000000000000000000001a");
+  topology_metrics_churn_lookup_open(metrics_, 5, &origin, block_hash, 100);
+  size_t record_count = metrics_->churn.ring_count;
+  /* Re-open with the same (origin, message_id) is a no-op: the OPEN record
+     stays, find_requested does not double-count. */
+  topology_metrics_churn_lookup_open(metrics_, 5, &origin, block_hash, 200);
+  EXPECT_EQ(metrics_->churn.ring_count, record_count);
+  EXPECT_EQ(metrics_->churn.stats.find_requested, 1u);
+  size_t record_slot = (record_count - 1) % CHURN_LOOKUP_RING_CAPACITY;
+  EXPECT_EQ(metrics_->churn.ring[record_slot].start_time_ms, 100u);
 }
 
 TEST_F(ChurnMetrics, ChurnLookupRingOverwritesOldest) {

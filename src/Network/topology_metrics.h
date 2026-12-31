@@ -36,14 +36,14 @@ typedef struct network_t network_t;
 #define CHURN_LOOKUP_RING_CAPACITY 64
 #define CHURN_DUP_LRU_CAPACITY 256
 
-typedef enum churn_lookup_reason_t {
+typedef enum churn_lookup_reason_e {
   CHURN_LOOKUP_OPEN = 0,      /* in-flight */
   CHURN_LOOKUP_FOUND = 1,
   CHURN_LOOKUP_NOT_FOUND = 2,
   CHURN_LOOKUP_TTL = 3,
   CHURN_LOOKUP_DEADLINE = 4,  /* 30s wanted-list deadline sweep */
   CHURN_LOOKUP_CANCELLED = 5, /* requester stream died, entry pruned */
-} churn_lookup_reason_t;
+} churn_lookup_reason_e;
 
 /* Counter-only view (also the snapshot/render struct — the dup LRU array
    and the ring array are deliberately excluded from snapshots; the LRU
@@ -85,7 +85,7 @@ typedef struct churn_lookup_record_t {
   uint32_t hops_forwarded;
   uint32_t dup_arrivals;
   uint64_t reply_bytes;
-  uint8_t reason;           /* churn_lookup_reason_t */
+  uint8_t reason;           /* churn_lookup_reason_e */
 } churn_lookup_record_t;
 
 typedef struct churn_metrics_t {
@@ -161,7 +161,7 @@ void topology_metrics_churn_lookup_open(topology_metrics_t* metrics,
 void topology_metrics_churn_lookup_close(topology_metrics_t* metrics,
                                          uint64_t message_id,
                                          const node_id_t* origin_id,
-                                         churn_lookup_reason_t reason,
+                                         churn_lookup_reason_e reason,
                                          uint64_t reply_bytes);
 
 #endif
