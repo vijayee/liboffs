@@ -1,0 +1,157 @@
+//
+// Created by victor on 12/30/25.
+//
+
+#include <gtest/gtest.h>
+#include <cstring>
+#include <cstdint>
+extern "C" {
+#include "../src/Network/topology_metrics.h"
+}
+
+namespace {
+
+void fill_node_id(node_id_t* id, const char* hex16) {
+  memset(id, 0, sizeof(*id));
+  for (int nibble_index = 0; nibble_index < 16; nibble_index++) {
+    char nibble = hex16[nibble_index];
+    uint8_t value = (nibble >= '0' && nibble <= '9') ? static_cast<uint8_t>(nibble - '0')
+                                                     : static_cast<uint8_t>(nibble - 'a' + 10);
+    id->hash[nibble_index / 2] |=
+        (nibble_index % 2 == 0) ? static_cast<uint8_t>(value << 4) : value;
+  }
+}
+
+uint8_t block_hash[32];
+
+class ChurnMetrics : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    memset(block_hash, 0xAB, sizeof(block_hash));
+    metrics_ = topology_metrics_create(NULL);
+    ASSERT_NE(metrics_, nullptr);
+  }
+  void TearDown() override { topology_metrics_destroy(metrics_); }
+  topology_metrics_t* metrics_ = nullptr;
+};
+
+TEST_F(ChurnMetrics, ChurnLookupOpenAndClose) {
+  node_id_t origin;
+  fill_node_id(&origin, "0123456789abcdef0123456789abcdef");
+  topology_metrics_churn_lookup_open(metrics_, 7, &origin, block_hash, 1000);
+  ASSERT_EQ(metrics_->churn.stats.find_requested, 1u);
+  ASSERT_EQ(metrics_->churn.ring_count, 1u);
+  size_t record_slot = (metrics_->churn.ring_count - 1) % CHURN_LOOKUP_RING_CAPACITY;
+  const churn_lookup_record_t& record = metrics_->churn.ring[record_slot];
+  EXPECT_EQ(record.message_id, 7u);
+  EXPECT_EQ(record.reason, CHURN_LOOKUP_OPEN);
+  EXPECT_EQ(record.hops_forwarded, 0u);
+  EXPECT_EQ(record.start_time_ms, 1000u);
+  EXPECT_EQ(memcmp(record.hash_prefix, block_hash, 8), 0);
+
+  topology_metrics_churn_record_hop(metrics_, &origin, 7);
+  EXPECT_EQ(record.hops_forwarded, 1u);
+
+  topology_metrics_churn_lookup_close(metrics_, 7, &origin,
+                                      CHURN_LOOKUP_FOUND, 1234);
+  EXPECT_EQ(record.reason, CHURN_LOOKUP_FOUND);
+  EXPECT_EQ(record.reply_bytes, 1234u);
+
+  /* Close on an already-closed or missing record is a no-op. */
+  topology_metrics_churn_lookup_close(metrics_, 7, &origin,
+                                      CHURN_LOOKUP_DEADLINE, 0);
+  EXPECT_EQ(record.reason, CHURN_LOOKUP_FOUND);
+  topology_metrics_churn_lookup_close(metrics_, 99, &origin,
+                                      CHURN_LOOKUP_FOUND, 0);
+}
+
+TEST_F(ChurnMetrics, ChurnLookupRingOverwritesOldest) {
+  node_id_t origin;
+  fill_node_id(&origin, "feed0000000000000000000000000001");
+  for (uint64_t lookup_index = 1;
+       lookup_index <= CHURN_LOOKUP_RING_CAPACITY + 4; lookup_index++) {
+    topology_metrics_churn_lookup_open(metrics_, lookup_index, &origin,
+                                       block_hash, lookup_index);
+    topology_metrics_churn_lookup_close(metrics_, lookup_index, &origin,
+                                        CHURN_LOOKUP_NOT_FOUND, 0);
+  }
+  EXPECT_EQ(metrics_->churn.ring_count, CHURN_LOOKUP_RING_CAPACITY + 4);
+  EXPECT_EQ(metrics_->churn.stats.find_requested, CHURN_LOOKUP_RING_CAPACITY + 4);
+  /* The newest record (id 68) sits at index 67 % 64 = 3. */
+  const churn_lookup_record_t& newest =
+      metrics_->churn.ring[(CHURN_LOOKUP_RING_CAPACITY + 4 - 1) %
+                           CHURN_LOOKUP_RING_CAPACITY];
+  EXPECT_EQ(newest.message_id, CHURN_LOOKUP_RING_CAPACITY + 4);
+  EXPECT_EQ(newest.reason, CHURN_LOOKUP_NOT_FOUND);
+}
+
+TEST_F(ChurnMetrics, ChurnDupLruCountsRepeatArrivalsAndBumpsRecord) {
+  node_id_t origin;
+  fill_node_id(&origin, "cafe0000000000000000000000000002");
+  uint64_t message_id = 42;
+  topology_metrics_churn_query_rx(metrics_, &origin, message_id, 1000);
+  EXPECT_EQ(metrics_->churn.stats.duplicate_query_arrivals, 0u);
+  topology_metrics_churn_lookup_open(metrics_, message_id, &origin,
+                                     block_hash, 1000);
+  topology_metrics_churn_query_rx(metrics_, &origin, message_id, 1001);
+  EXPECT_EQ(metrics_->churn.stats.duplicate_query_arrivals, 1u);
+  size_t record_slot = (metrics_->churn.ring_count - 1) % CHURN_LOOKUP_RING_CAPACITY;
+  EXPECT_EQ(metrics_->churn.ring[record_slot].dup_arrivals, 1u);
+  topology_metrics_churn_query_rx(metrics_, &origin, message_id, 1002);
+  EXPECT_EQ(metrics_->churn.stats.duplicate_query_arrivals, 2u);
+  EXPECT_EQ(metrics_->churn.ring[record_slot].dup_arrivals, 2u);
+  /* Different message id is NOT a duplicate. */
+  topology_metrics_churn_query_rx(metrics_, &origin, message_id + 1, 1003);
+  EXPECT_EQ(metrics_->churn.stats.duplicate_query_arrivals, 2u);
+}
+
+TEST_F(ChurnMetrics, ChurnDupLruEvictsOldestOnCapacity) {
+  node_id_t origin_a;
+  node_id_t origin_b;
+  fill_node_id(&origin_a, "a0000000000000000000000000000001");
+  fill_node_id(&origin_b, "b0000000000000000000000000000001");
+  /* Fill the LRU with distinct (origin_a, lookup_index). */
+  for (uint64_t lookup_index = 0; lookup_index < CHURN_DUP_LRU_CAPACITY;
+       lookup_index++) {
+    topology_metrics_churn_query_rx(metrics_, &origin_a, lookup_index,
+                                    1000 + lookup_index);
+  }
+  EXPECT_EQ(metrics_->churn.stats.dup_lru_count, CHURN_DUP_LRU_CAPACITY);
+  /* Lookup 0 has the oldest last_seen (1000) — a fresh arrival displaces it. */
+  topology_metrics_churn_query_rx(metrics_, &origin_b, 900000, 2000);
+  EXPECT_EQ(metrics_->churn.stats.dup_lru_count, CHURN_DUP_LRU_CAPACITY);
+  /* Re-arrival of the evicted key is treated as first-seen (no dup). */
+  topology_metrics_churn_query_rx(metrics_, &origin_a, 0, 2001);
+  EXPECT_EQ(metrics_->churn.stats.duplicate_query_arrivals, 0u);
+}
+
+TEST_F(ChurnMetrics, ChurnTxRxClassification) {
+  topology_metrics_churn_tx(metrics_, WIRE_FIND_BLOCK, 100);
+  EXPECT_EQ(metrics_->churn.stats.find_hops_forwarded, 1u);
+  topology_metrics_churn_tx(metrics_, WIRE_SEEKING_BLOCKS, 50);
+  topology_metrics_churn_tx(metrics_, WIRE_RANK_BLOCK, 40);
+  EXPECT_EQ(metrics_->churn.stats.seeks_sent, 1u);
+  EXPECT_EQ(metrics_->churn.stats.rank_sends, 1u);
+  EXPECT_EQ(metrics_->churn.stats.bg_tx_bytes, 90u);
+  topology_metrics_churn_tx(metrics_, WIRE_FIND_BLOCK_RESPONSE, 10);
+  /* Response types are outside the background set and not classified tx. */
+  EXPECT_EQ(metrics_->churn.stats.bg_tx_bytes, 90u);
+
+  topology_metrics_churn_rx(metrics_, WIRE_STORE_BLOCK, 300);
+  topology_metrics_churn_rx(metrics_, WIRE_STORE_BLOCK_RESPONSE, 20);
+  EXPECT_EQ(metrics_->churn.stats.store_requests, 1u);
+  EXPECT_EQ(metrics_->churn.stats.store_acks, 1u);
+  topology_metrics_churn_rx(metrics_, WIRE_SEEKING_BLOCKS_RESPONSE, 60);
+  topology_metrics_churn_rx(metrics_, WIRE_PING_BLOCK, 30);
+  topology_metrics_churn_rx(metrics_, WIRE_CLOSEST_NODES, 70);
+  topology_metrics_churn_rx(metrics_, WIRE_CLOSEST_NODES_PROGRESS, 70);
+  topology_metrics_churn_rx(metrics_, WIRE_MEASURE_NODES, 70);
+  EXPECT_EQ(metrics_->churn.stats.seek_offers_rx, 1u);
+  EXPECT_EQ(metrics_->churn.stats.ping_block_rx, 1u);
+  EXPECT_EQ(metrics_->churn.stats.closest_nodes_rx, 2u);
+  /* SEEKING_BLOCKS_RESPONSE 60 + PING_BLOCK 30 + CLOSEST_NODES 70 +
+     CLOSEST_NODES_PROGRESS 70 + MEASURE_NODES 70 = 300. */
+  EXPECT_EQ(metrics_->churn.stats.bg_rx_bytes, 300u);
+}
+
+}  // namespace

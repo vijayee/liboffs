@@ -1,5 +1,6 @@
 #include "topology_metrics.h"
 #include "../Util/allocator.h"
+#include "wire.h"
 #include <string.h>
 
 topology_metrics_t* topology_metrics_create(scheduler_pool_t* pool) {
@@ -120,4 +121,185 @@ void topology_metrics_update_rings(topology_metrics_t* metrics,
   }
   memcpy(metrics->ring_entries, entries, count * sizeof(ring_topology_entry_t));
   metrics->ring_entry_count = count;
+}
+
+/* ---- Phase 0 churn metrics (observation-only) ---- */
+
+static const uint8_t churn_background_classes[] = {
+  WIRE_SEEKING_BLOCKS, WIRE_SEEKING_BLOCKS_RESPONSE,
+  WIRE_RANK_BLOCK,
+  WIRE_PING_BLOCK, WIRE_PING_BLOCK_RESPONSE,
+  WIRE_GOSSIP, WIRE_GOSSIP_PULL,
+  WIRE_ANTI_ENTROPY, WIRE_ANTI_ENTROPY_OFFER, WIRE_ANTI_ENTROPY_RESPONSE,
+  WIRE_CLOSEST_NODES, WIRE_CLOSEST_NODES_RESPONSE, WIRE_CLOSEST_NODES_PROGRESS,
+  WIRE_MEASURE_NODES, WIRE_MEASURE_NODES_RESPONSE,
+};
+
+static bool churn_is_background_class(uint8_t wire_type) {
+  for (size_t class_index = 0; class_index < sizeof(churn_background_classes);
+       class_index++) {
+    if (churn_background_classes[class_index] == wire_type) return true;
+  }
+  return false;
+}
+
+void topology_metrics_churn_tx(topology_metrics_t* metrics,
+                               uint8_t wire_type, size_t wire_bytes) {
+  if (metrics == NULL || wire_bytes == 0) return;
+  switch (wire_type) {
+    case WIRE_FIND_BLOCK:
+      metrics->churn.stats.find_hops_forwarded++;
+      break;
+    case WIRE_SEEKING_BLOCKS:
+      metrics->churn.stats.seeks_sent++;
+      break;
+    case WIRE_RANK_BLOCK:
+      metrics->churn.stats.rank_sends++;
+      break;
+    default:
+      break;
+  }
+  if (churn_is_background_class(wire_type)) {
+    metrics->churn.stats.bg_tx_bytes += wire_bytes;
+  }
+}
+
+void topology_metrics_churn_rx(topology_metrics_t* metrics,
+                               uint8_t wire_type, size_t wire_bytes) {
+  if (metrics == NULL || wire_bytes == 0) return;
+  switch (wire_type) {
+    case WIRE_STORE_BLOCK:
+      metrics->churn.stats.store_requests++;
+      break;
+    case WIRE_STORE_BLOCK_RESPONSE:
+      metrics->churn.stats.store_acks++;
+      break;
+    case WIRE_SEEKING_BLOCKS_RESPONSE:
+      metrics->churn.stats.seek_offers_rx++;
+      break;
+    case WIRE_PING_BLOCK:
+      metrics->churn.stats.ping_block_rx++;
+      break;
+    case WIRE_CLOSEST_NODES:
+    case WIRE_CLOSEST_NODES_RESPONSE:
+    case WIRE_CLOSEST_NODES_PROGRESS:
+      metrics->churn.stats.closest_nodes_rx++;
+      break;
+    default:
+      break;
+  }
+  if (churn_is_background_class(wire_type)) {
+    metrics->churn.stats.bg_rx_bytes += wire_bytes;
+  }
+}
+
+/* Find the open ring record matching (origin_id, message_id), or NULL.
+   Only reason==OPEN records match. */
+static churn_lookup_record_t* churn_find_open_record(
+    churn_metrics_t* churn, const node_id_t* origin_id, uint64_t message_id) {
+  if (churn == NULL || origin_id == NULL) return NULL;
+  size_t start = churn->ring_count > CHURN_LOOKUP_RING_CAPACITY
+                     ? churn->ring_count - CHURN_LOOKUP_RING_CAPACITY
+                     : 0;
+  for (size_t index = start; index < churn->ring_count; index++) {
+    churn_lookup_record_t* record =
+        &churn->ring[index % CHURN_LOOKUP_RING_CAPACITY];
+    if (record->reason == CHURN_LOOKUP_OPEN &&
+        record->message_id == message_id &&
+        node_id_equals(&record->origin_id, origin_id)) {
+      return record;
+    }
+  }
+  return NULL;
+}
+
+static churn_dup_entry_t* churn_dup_find(churn_metrics_t* churn,
+                                         const node_id_t* origin_id,
+                                         uint64_t message_id) {
+  for (size_t entry_index = 0; entry_index < churn->stats.dup_lru_count;
+       entry_index++) {
+    if (churn->dup_lru[entry_index].message_id == message_id &&
+        node_id_equals(&churn->dup_lru[entry_index].origin_id, origin_id)) {
+      return &churn->dup_lru[entry_index];
+    }
+  }
+  return NULL;
+}
+
+void topology_metrics_churn_query_rx(topology_metrics_t* metrics,
+                                     const node_id_t* origin_id,
+                                     uint64_t message_id, uint64_t now_ms) {
+  if (metrics == NULL || origin_id == NULL) return;
+  churn_metrics_t* churn = &metrics->churn;
+  churn_dup_entry_t* entry = churn_dup_find(churn, origin_id, message_id);
+  if (entry != NULL) {
+    churn->stats.duplicate_query_arrivals++;
+    entry->last_seen_ms = now_ms;
+    churn_lookup_record_t* record =
+        churn_find_open_record(churn, origin_id, message_id);
+    if (record != NULL) record->dup_arrivals++;
+    return;
+  }
+  if (churn->stats.dup_lru_count < CHURN_DUP_LRU_CAPACITY) {
+    entry = &churn->dup_lru[churn->stats.dup_lru_count++];
+    entry->origin_id = *origin_id;
+    entry->message_id = message_id;
+    entry->last_seen_ms = now_ms;
+  } else {
+    /* LRU evict: overwrite the least recently seen entry. */
+    size_t oldest = 0;
+    for (size_t entry_index = 1; entry_index < churn->stats.dup_lru_count;
+         entry_index++) {
+      if (churn->dup_lru[entry_index].last_seen_ms <
+          churn->dup_lru[oldest].last_seen_ms) {
+        oldest = entry_index;
+      }
+    }
+    entry = &churn->dup_lru[oldest];
+    entry->origin_id = *origin_id;
+    entry->message_id = message_id;
+    entry->last_seen_ms = now_ms;
+  }
+}
+
+void topology_metrics_churn_record_hop(topology_metrics_t* metrics,
+                                       const node_id_t* origin_id,
+                                       uint64_t message_id) {
+  if (metrics == NULL) return;
+  churn_lookup_record_t* record = churn_find_open_record(
+      &metrics->churn, origin_id, message_id);
+  if (record != NULL) record->hops_forwarded++;
+}
+
+void topology_metrics_churn_lookup_open(topology_metrics_t* metrics,
+                                        uint64_t message_id,
+                                        const node_id_t* origin_id,
+                                        const uint8_t* block_hash,
+                                        uint64_t now_ms) {
+  if (metrics == NULL || origin_id == NULL || block_hash == NULL) return;
+  churn_metrics_t* churn = &metrics->churn;
+  if (churn_find_open_record(churn, origin_id, message_id) != NULL) return;
+  churn_lookup_record_t* record =
+      &churn->ring[churn->ring_count % CHURN_LOOKUP_RING_CAPACITY];
+  memset(record, 0, sizeof(*record));
+  record->origin_id = *origin_id;
+  record->message_id = message_id;
+  memcpy(record->hash_prefix, block_hash, sizeof(record->hash_prefix));
+  record->start_time_ms = now_ms;
+  record->reason = CHURN_LOOKUP_OPEN;
+  churn->ring_count++;
+  churn->stats.find_requested++;
+}
+
+void topology_metrics_churn_lookup_close(topology_metrics_t* metrics,
+                                         uint64_t message_id,
+                                         const node_id_t* origin_id,
+                                         churn_lookup_reason_t reason,
+                                         uint64_t reply_bytes) {
+  if (metrics == NULL) return;
+  churn_lookup_record_t* record =
+      churn_find_open_record(&metrics->churn, origin_id, message_id);
+  if (record == NULL) return;
+  record->reason = (uint8_t)reason;
+  record->reply_bytes = reply_bytes;
 }

@@ -9,6 +9,7 @@
 #include "peer_connection.h"
 #include "node_id.h"
 #include "rate_limit.h"
+#include "wire.h"
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -27,6 +28,77 @@ typedef struct ring_topology_entry_t {
    rule blesses). Lets health snapshots ride the network actor's
    round-trip machinery without a separate health context field. */
 typedef struct network_t network_t;
+
+/* ---- Phase 0 churn metrics (SELF_INFLICTED_CHURN.md §8, slice 1) ----
+   Observation-only counters, duplicate-arrival LRU and 64-record lookup
+   ring. Single writer: the network actor. Plain uint64_t — no locks. */
+
+#define CHURN_LOOKUP_RING_CAPACITY 64
+#define CHURN_DUP_LRU_CAPACITY 256
+
+typedef enum churn_lookup_reason_t {
+  CHURN_LOOKUP_OPEN = 0,      /* in-flight */
+  CHURN_LOOKUP_FOUND = 1,
+  CHURN_LOOKUP_NOT_FOUND = 2,
+  CHURN_LOOKUP_TTL = 3,
+  CHURN_LOOKUP_DEADLINE = 4,  /* 30s wanted-list deadline sweep */
+  CHURN_LOOKUP_CANCELLED = 5, /* requester stream died, entry pruned */
+} churn_lookup_reason_t;
+
+/* Counter-only view (also the snapshot/render struct — the dup LRU array
+   and the ring array are deliberately excluded from snapshots; the LRU
+   occupancy rides in stats as dup_lru_count). */
+typedef struct churn_metrics_stats_t {
+  /* find */
+  uint64_t find_requested;
+  uint64_t find_hops_forwarded;
+  uint64_t duplicate_query_arrivals;
+  uint64_t not_found_notifies;
+  uint64_t ttl_expiries;
+  uint64_t block_reply_events;
+  uint64_t block_reply_bytes;
+  /* store */
+  uint64_t store_requests;
+  uint64_t store_acks;
+  /* background */
+  uint64_t seeks_sent;
+  uint64_t seek_offers_rx;
+  uint64_t rank_sends;
+  uint64_t ping_block_rx;
+  uint64_t closest_nodes_rx;
+  uint64_t bg_rx_bytes;
+  uint64_t bg_tx_bytes;
+  size_t dup_lru_count;   /* observation LRU occupancy (render/snapshot) */
+} churn_metrics_stats_t;
+
+typedef struct churn_dup_entry_t {
+  node_id_t origin_id;
+  uint64_t message_id;
+  uint64_t last_seen_ms;
+} churn_dup_entry_t;
+
+typedef struct churn_lookup_record_t {
+  node_id_t origin_id;
+  uint64_t message_id;
+  uint8_t hash_prefix[8];   /* first 8 bytes of the block hash */
+  uint64_t start_time_ms;
+  uint32_t hops_forwarded;
+  uint32_t dup_arrivals;
+  uint64_t reply_bytes;
+  uint8_t reason;           /* churn_lookup_reason_t */
+} churn_lookup_record_t;
+
+typedef struct churn_metrics_t {
+  churn_metrics_stats_t stats;
+  /* Observation-only LRU of (origin_id, message_id): repeat arrival ->
+     stats.duplicate_query_arrivals++ only. NEVER consulted by routing.
+     Occupancy is stats.dup_lru_count. */
+  churn_dup_entry_t dup_lru[CHURN_DUP_LRU_CAPACITY];
+  /* Recent lookups ring: records written at index ring_count % capacity;
+     overwrite is silent (oldest record). ring_count is monotonic. */
+  churn_lookup_record_t ring[CHURN_LOOKUP_RING_CAPACITY];
+  size_t ring_count;
+} churn_metrics_t;
 
 typedef struct topology_metrics_t {
   actor_t actor;
@@ -51,6 +123,7 @@ typedef struct topology_metrics_t {
 
   struct network_t* network;   /* create-time back-pointer, immutable */
   uint64_t collect_interval_ms;
+  churn_metrics_t churn;
 } topology_metrics_t;
 
 topology_metrics_t* topology_metrics_create(scheduler_pool_t* pool);
@@ -63,5 +136,32 @@ void topology_metrics_update_peers(topology_metrics_t* metrics,
 void topology_metrics_update_rings(topology_metrics_t* metrics,
                                     const ring_topology_entry_t* entries,
                                     size_t count);
+
+/* Phase 0 churn — observation hooks (all run on the network actor). */
+void topology_metrics_churn_tx(topology_metrics_t* metrics,
+                               uint8_t wire_type, size_t wire_bytes);
+void topology_metrics_churn_rx(topology_metrics_t* metrics,
+                               uint8_t wire_type, size_t wire_bytes);
+/* Observe an inbound find query (origin, message_id): dup LRU +
+   duplicate_query_arrivals + matching open-record dup_arrivals bump. */
+void topology_metrics_churn_query_rx(topology_metrics_t* metrics,
+                                     const node_id_t* origin_id,
+                                     uint64_t message_id, uint64_t now_ms);
+/* Bump hops_forwarded on the open record matching (origin_id, message_id). */
+void topology_metrics_churn_record_hop(topology_metrics_t* metrics,
+                                       const node_id_t* origin_id,
+                                       uint64_t message_id);
+/* Origin-side lifecycle: open on a NEW wanted entry, close at a
+   termination site. Close on a missing/already-closed record is a no-op. */
+void topology_metrics_churn_lookup_open(topology_metrics_t* metrics,
+                                        uint64_t message_id,
+                                        const node_id_t* origin_id,
+                                        const uint8_t* block_hash,
+                                        uint64_t now_ms);
+void topology_metrics_churn_lookup_close(topology_metrics_t* metrics,
+                                         uint64_t message_id,
+                                         const node_id_t* origin_id,
+                                         churn_lookup_reason_t reason,
+                                         uint64_t reply_bytes);
 
 #endif
