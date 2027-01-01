@@ -574,21 +574,24 @@ void block_cache_dispatch(void* state, message_t* msg) {
       /* Reject new blocks if cache is at capacity */
       if (entry == NULL && block_cache->max_capacity_bytes > 0 &&
           ATOMIC_LOAD(&block_cache->current_bytes) + (size_t)block_cache->type > ATOMIC_LOAD(&block_cache->max_capacity_bytes)) {
-        /* No room for a new block */
+        /* No room for a new block. The hash travels on the result so the
+           receiver can correlate a rejected accepted-store put with its
+           pending accept-reply context (Phase 1 §1.3 decline on FULL). */
         if (is_async) { block_destroy(p->block); p->block = NULL; }
-        DESTROY(result_hash, buffer);
         p->result = CACHE_PUT_FULL;
         if (p->reply_to != NULL) {
           cache_put_result_payload_t* result = get_clear_memory(sizeof(cache_put_result_payload_t));
           result->result = p->result;
           result->fib = 0;
-          result->hash = NULL;
+          result->hash = result_hash;
           result->reply_to = NULL;
           message_t reply;
           reply.type = CACHE_PUT_RESULT;
           reply.payload = result;
-          reply.payload_destroy = free;
+          reply.payload_destroy = cache_put_result_payload_destroy;
           actor_send(p->reply_to, &reply);
+        } else {
+          DESTROY(result_hash, buffer);
         }
         break;
       }
@@ -600,20 +603,21 @@ void block_cache_dispatch(void* state, message_t* msg) {
            receipt that nothing would ever close. */
         if (p->put_group != 0 && _put_group_ended(block_cache, p->put_group)) {
           if (is_async) { block_destroy(p->block); p->block = NULL; }
-          DESTROY(result_hash, buffer);
           p->result = CACHE_PUT_FULL;
           if (p->reply_to != NULL) {
             cache_put_result_payload_t* result = get_clear_memory(sizeof(cache_put_result_payload_t));
             result->result = p->result;
             result->promoted = 0;
             result->fib = 0;
-            result->hash = NULL;
+            result->hash = result_hash;
             result->reply_to = NULL;
             message_t reply;
             reply.type = CACHE_PUT_RESULT;
             reply.payload = result;
-            reply.payload_destroy = free;
+            reply.payload_destroy = cache_put_result_payload_destroy;
             actor_send(p->reply_to, &reply);
+          } else {
+            DESTROY(result_hash, buffer);
           }
           break;
         }
@@ -639,8 +643,11 @@ void block_cache_dispatch(void* state, message_t* msg) {
           index_entry_destroy(entry);
           entry = NULL;
           if (is_async) { block_destroy(p->block); p->block = NULL; }
-          DESTROY(result_hash, buffer);
-          result_hash = NULL;
+          /* The hash stays referenced here: the async reply below carries it
+             (the receiver correlates a rejected accepted-store put with its
+             pending accept-reply context, Phase 1 §1.3 decline on ERROR)
+             and cache_put_result_payload_destroy releases it; the sync path
+             releases it further down. */
           p->result = CACHE_PUT_ERROR;
         } else {
           entry->section_id = write_payload.section_id;

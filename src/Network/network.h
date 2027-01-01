@@ -75,6 +75,32 @@ typedef struct store_pending_t {
   uint64_t deadline_ms;    /* 0 = no deadline (back-compat; never swept) */
 } store_pending_t;
 
+/* Pending accept reply for an incoming store whose async cache write is
+   still in flight (Phase 1 §1.3 — truthful storage): the ACCEPTED branch of
+   network_handle_store_block verifies the bytes, enqueues block_cache_put
+   (reply_to = the network actor), and records this context instead of
+   replying. The accept response is emitted only from the CACHE_PUT_RESULT
+   callback once the write completed (NEW/EXISTS = verified local
+   commitment); put ERROR/FULL answers with a decline. Kept per accepting
+   node only; sub-forwards repeat the parent's message_id, so append dedups
+   on message_id. `block_hash` is a local COPY (plain bytes, not a
+   referenced buffer): CACHE_PUT_RESULT carries no message id, so the put
+   result is matched by hash bytes — see the collision caveat at the
+   matching site. */
+#define STORE_ACK_PENDING_MAX 32
+
+typedef struct store_ack_pending_t {
+  uint64_t message_id;
+  uint8_t block_hash[32];
+  node_id_t holder;             /* self — sent as the accept's holder field */
+  node_id_t path[WIRE_MAX_PATH];/* incoming store path (pre-self-append) */
+  uint8_t path_len;
+  uint32_t block_fib;
+  uint8_t replicas_remaining;   /* post-decrement value at accept time */
+  uint64_t start_time_ms;       /* the store's wire start_time (latency basis) */
+  uint64_t deadline_ms;
+} store_ack_pending_t;
+
 // Bootstrap identity expectation: armed when a pinned config-seeded
 // bootstrap entry is dialed (keyed by the dialed candidate address). The
 // salutation exchange on a connection to that address must confirm the
@@ -243,6 +269,16 @@ typedef struct network_t {
   store_pending_t* store_pending;
   size_t           store_pending_count;
   size_t           store_pending_capacity;
+
+  /* Pending accept replies for incoming stores (Phase 1 §1.3). Fixed flat
+     array like closest_pending (cap STORE_ACK_PENDING_MAX); no per-entry
+     allocations (the hash is plain bytes), so the table lives and dies with
+     the network_t — network_destroy just resets count. Swept by
+     network_handle_request_timeout_tick: an expired entry is dropped with
+     NO reply (silence) — the origin's own deadline sweep reports the actual
+     acks. */
+  store_ack_pending_t store_ack_pending[STORE_ACK_PENDING_MAX];
+  size_t              store_ack_pending_count;
 
   /* Pending CACHE_ACTOR fetches issued by this actor's handlers. The cache's
      LRU/index/sections are owned by the block_cache actor; the network actor

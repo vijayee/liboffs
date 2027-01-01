@@ -2011,25 +2011,61 @@ TEST_F(RpcIntegrationTest, StoreBlockHebbianDiamond) {
       << "Node A should have received STORE_BLOCK_RESPONSE";
 
   // Hebbian weight should increase toward at least one peer after
-  // receiving an accepted STORE_BLOCK_RESPONSE
-  auto hebbian_after_a = get_hebbian(diamond[0].control_fd);
-  bool hebbian_increased_for_any_peer = false;
-  for (size_t idx = 1; idx < diamond.size(); idx++) {
-    if (hebbian_increased(hebbian_before_a, hebbian_after_a, diamond[idx].node_id)) {
-      hebbian_increased_for_any_peer = true;
-      break;
-    }
-  }
-  EXPECT_TRUE(hebbian_increased_for_any_peer)
-      << "Node A's Hebbian weight toward at least one peer should have increased after STORE_BLOCK";
+  // receiving an accepted STORE_BLOCK_RESPONSE (polled below, Phase 1 §1.3
+  // defers the learning to the CACHE_PUT_RESULT callback).
 
   // Intermediate nodes B and C should strengthen Hebbian weight toward A
-  // (the predecessor that sent the STORE_BLOCK) on acceptance
-  auto hebbian_after_b = get_hebbian(diamond[1].control_fd);
-  EXPECT_TRUE(hebbian_increased(hebbian_before_b, hebbian_after_b, diamond[0].node_id))
+  // (the predecessor that sent the STORE_BLOCK) on acceptance.
+  // Poll with a bounded deadline: Phase 1 §1.3 defers both the accept reply
+  // AND the accept-side Hebbian strengthen to the CACHE_PUT_RESULT callback,
+  // so under relay/control latency the strengthen can land several seconds
+  // after the STORE_BLOCK (the same reason the warm-up above polls instead
+  // of sleeping a fixed 1s). Fixed 3s sleeps flaked here (the boost landed
+  // between the event check and the first hebbian read).
+  auto wait_for_hebbian_increase = [&](int control_fd,
+                                       const std::vector<HebbianEntry>& before,
+                                       const std::string& peer_id) {
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::seconds(20);
+    bool increased = false;
+    while (!increased && std::chrono::steady_clock::now() < deadline) {
+      auto snapshot = get_hebbian(control_fd);
+      if (hebbian_increased(before, snapshot, peer_id)) {
+        increased = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    return increased;
+  };
+  {
+    // Node A: the accept responses travel the deferred-ack path too, so the
+    // origin's hebbian_apply_success can land after the fixed 3s window.
+    bool hebbian_increased_for_any_peer = false;
+    const auto a_deadline = std::chrono::steady_clock::now() +
+                            std::chrono::seconds(20);
+    while (!hebbian_increased_for_any_peer &&
+           std::chrono::steady_clock::now() < a_deadline) {
+      auto hebbian_after_a = get_hebbian(diamond[0].control_fd);
+      for (size_t idx = 1; idx < diamond.size(); idx++) {
+        if (hebbian_increased(hebbian_before_a, hebbian_after_a,
+                              diamond[idx].node_id)) {
+          hebbian_increased_for_any_peer = true;
+          break;
+        }
+      }
+      if (!hebbian_increased_for_any_peer) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+      }
+    }
+    EXPECT_TRUE(hebbian_increased_for_any_peer)
+        << "Node A's Hebbian weight toward at least one peer should have increased after STORE_BLOCK";
+  }
+  EXPECT_TRUE(wait_for_hebbian_increase(diamond[1].control_fd,
+                                        hebbian_before_b, diamond[0].node_id))
       << "Node B's Hebbian weight toward A should have increased after accepting STORE_BLOCK";
-  auto hebbian_after_c = get_hebbian(diamond[2].control_fd);
-  EXPECT_TRUE(hebbian_increased(hebbian_before_c, hebbian_after_c, diamond[0].node_id))
+  EXPECT_TRUE(wait_for_hebbian_increase(diamond[2].control_fd,
+                                        hebbian_before_c, diamond[0].node_id))
       << "Node C's Hebbian weight toward A should have increased after accepting STORE_BLOCK";
 
   // Verify forwarding is bounded (no loops via visited bloom filter)

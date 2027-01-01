@@ -796,6 +796,8 @@ struct store_pending_t;
 static store_pending_t* network_store_pending_append(network_t* network, uint64_t message_id, actor_t* reply_to, buffer_t* hash, uint32_t block_fib, uint8_t replicas_needed, uint64_t deadline_ms);
 static store_pending_t* network_store_pending_find(network_t* network, uint64_t message_id);
 static void network_store_pending_finalize(network_t* network, store_pending_t* entry, size_t entry_index, churn_store_reason_e churn_reason);
+static store_ack_pending_t* network_store_ack_pending_find(network_t* network, uint64_t message_id);
+static void network_store_ack_pending_take(network_t* network, size_t index, store_ack_pending_t* out);
 static void network_deliver_to_interested_peers(network_t* network, const buffer_t* hash, const block_t* block, const node_id_t* exclude_id);
 static void network_find_forward(network_t* network, const wire_find_block_t* find_in);
 static void network_local_find_resume(network_t* network, buffer_t* hash,
@@ -2097,6 +2099,11 @@ void network_destroy(network_t* network) {
     network->store_pending_count = 0;
     network->store_pending_capacity = 0;
   }
+
+  // Free the store-ack pending table (Phase 1 §1.3). Fixed flat array of
+  // plain-value entries (the hash is a byte copy, nothing referenced), so
+  // the table lives and dies with the network_t — only the count resets.
+  network->store_ack_pending_count = 0;
 #ifdef HAS_MSQUIC
   /* Destroy the listener (and its pd_loop) — nothing else owns it. Skipping
      this leaked the loop's completion-port handle plus the listener actor on
@@ -3711,6 +3718,188 @@ static void network_store_pending_finalize(network_t* network,
   network_store_pending_remove(network, entry_index);
 }
 
+// --- Store ACK pending (Phase 1 §1.3 — truthful storage) ---
+//
+// An incoming store's acceptance reply is deferred to the CACHE_PUT_RESULT
+// callback so "accepted" always implies a verified local commitment (the
+// cache write completed). These helpers own that small context table.
+
+/* How long a pending accept reply may wait for the cache write's result
+   before the sweep drops it. The cache put normally completes within one
+   actor run; the deadline only bounds a lost/dropped result. A dropped
+   pending replies NOTHING — the origin's own deadline sweep reports the
+   actual acks (silence is the truthful outcome). */
+#define STORE_ACK_PENDING_TIMEOUT_MS 5000
+
+/* Append a pending accept-reply context. Dedups on message_id: sub-store
+   forwards repeat the parent's id, so a repeat receipt of the same store
+   must not double-book the accept (the existing pending answers for it).
+   On a full table the OLDEST pending is evicted (one log line) — its
+   acceptance is simply never sent (silence; the origin's deadline decides).
+   `path`/`path_len` is the incoming store path (pre-self-append); the
+   response path is built at send time by appending self. Returns the
+   entry's index on success, -1 when the new context was dropped. */
+static int network_store_ack_pending_append(network_t* network,
+                                            uint64_t message_id,
+                                            const uint8_t block_hash[32],
+                                            const node_id_t* holder,
+                                            const node_id_t* path,
+                                            uint8_t path_len,
+                                            uint32_t block_fib,
+                                            uint8_t replicas_remaining,
+                                            uint64_t start_time_ms,
+                                            uint64_t now_ms) {
+  if (network_store_ack_pending_find(network, message_id) != NULL) {
+    log_warn("store: ack pending for message %llu already queued — "
+             "dropping the duplicate accept context",
+             (unsigned long long)message_id);
+    return -1;
+  }
+  if (network->store_ack_pending_count >= STORE_ACK_PENDING_MAX) {
+    log_warn("store: ack pending table full (%d) — evicting the oldest "
+             "accept context (message %llu replies nothing)",
+             STORE_ACK_PENDING_MAX,
+             (unsigned long long)network->store_ack_pending[0].message_id);
+    store_ack_pending_t evicted;
+    network_store_ack_pending_take(network, 0, &evicted);
+  }
+  store_ack_pending_t* entry = &network->store_ack_pending[
+      network->store_ack_pending_count++];
+  entry->message_id = message_id;
+  memcpy(entry->block_hash, block_hash, 32);
+  entry->holder = *holder;
+  entry->path_len = path_len;
+  if (path_len > 0) {
+    memcpy(entry->path, path, path_len * sizeof(node_id_t));
+  }
+  entry->block_fib = block_fib;
+  entry->replicas_remaining = replicas_remaining;
+  entry->start_time_ms = start_time_ms;
+  entry->deadline_ms = now_ms + STORE_ACK_PENDING_TIMEOUT_MS;
+  return (int)(network->store_ack_pending_count - 1);
+}
+
+static store_ack_pending_t* network_store_ack_pending_find(
+    network_t* network, uint64_t message_id) {
+  for (size_t index = 0; index < network->store_ack_pending_count; index++) {
+    if (network->store_ack_pending[index].message_id == message_id) {
+      return &network->store_ack_pending[index];
+    }
+  }
+  return NULL;
+}
+
+/* Copy the entry at `index` into *out and remove it from the table
+   (order-preserving: eviction targets the oldest by append order, so
+   shift-remove, not swap-with-last).*/
+static void network_store_ack_pending_take(network_t* network, size_t index,
+                                           store_ack_pending_t* out) {
+  if (index >= network->store_ack_pending_count) return;
+  *out = network->store_ack_pending[index];
+  for (size_t shift = index; shift < network->store_ack_pending_count - 1;
+       shift++) {
+    network->store_ack_pending[shift] = network->store_ack_pending[shift + 1];
+  }
+  network->store_ack_pending_count--;
+}
+
+/* Expired pendings are removed WITHOUT any reply (silence — Phase 1 §1.3:
+   the origin's deadline sweep then reports the actual acks). One log line
+   per expiry. */
+static void network_store_ack_pending_sweep(network_t* network,
+                                            uint64_t now_ms) {
+  size_t index = 0;
+  while (index < network->store_ack_pending_count) {
+    if (network->store_ack_pending[index].deadline_ms <= now_ms) {
+      store_ack_pending_t expired;
+      network_store_ack_pending_take(network, index, &expired);
+      log_warn("store: ack pending expired (message %llu, holder %s) — "
+               "removed without a reply",
+               (unsigned long long)expired.message_id, expired.holder.str);
+      /* Don't advance — the take shifted a new entry into this slot. */
+    } else {
+      index++;
+    }
+  }
+}
+
+/* Send the accept store-block-response for a fulfilled ack pending. The
+   construction is moved VERBATIM from network_handle_store_block's old
+   accept reply (same wire fields): path = incoming path + self (self is
+   only appended while there is room), holder = self, replicas_remaining =
+   the post-decrement value captured at accept time, latency measured from
+   the store's wire start_time. */
+static void network_store_send_accept(network_t* network,
+                                      const store_ack_pending_t* pending) {
+  wire_store_block_response_t accept_resp;
+  memset(&accept_resp, 0, sizeof(accept_resp));
+  accept_resp.message_id = pending->message_id;
+  accept_resp.accepted = 1;
+  memcpy(&accept_resp.holder, &pending->holder, sizeof(node_id_t));
+  memcpy(accept_resp.block_hash, pending->block_hash, 32);
+  accept_resp.replicas_remaining = pending->replicas_remaining;
+
+  // Build response path: incoming path + self
+  uint8_t resp_path_len = pending->path_len;
+  if (resp_path_len < WIRE_MAX_PATH) {
+    memcpy(&accept_resp.path[resp_path_len], &pending->holder,
+           sizeof(node_id_t));
+    resp_path_len++;
+  }
+  memcpy(accept_resp.path, pending->path, pending->path_len * sizeof(node_id_t));
+  accept_resp.path_len = resp_path_len;
+
+  uint64_t now_ms = (uint64_t)time(NULL) * 1000;
+  accept_resp.latency_ms = (now_ms > pending->start_time_ms)
+      ? (uint64_t)(now_ms - pending->start_time_ms) : 0;
+
+  const node_id_t* reply_to = &pending->path[0];
+  if (pending->path_len > 0) {
+    reply_to = &pending->path[pending->path_len - 1];
+  }
+  peer_connection_t* reply_peer = connection_manager_lookup(&network->conn_mgr, reply_to);
+  if (reply_peer != NULL) {
+    cbor_item_t* cbor = wire_store_block_response_encode(&accept_resp);
+    conn_state_send(network, reply_peer, cbor);
+    cbor_decref(&cbor);
+    if (network->log != NULL) {
+      message_log_record(network->log, WIRE_STORE_BLOCK_RESPONSE, MSG_DIRECTION_SENT,
+                         reply_to, pending->message_id, pending->block_hash,
+                         0, &network->hebbian);
+    }
+  }
+}
+
+/* Build + send a store-block decline (accepted=0, replicas_remaining=0) to
+   the last node on the store path. Factored from the DECLINED/MAX_HOPS
+   reply in network_handle_store_block — reworked in Phase 1 §1.3 for the
+   verify-failure / absent-bytes accept branch decline too. */
+static void network_send_store_decline(network_t* network,
+                                       uint64_t message_id,
+                                       const uint8_t block_hash[32],
+                                       const node_id_t* reply_to) {
+  wire_store_block_response_t decline;
+  memset(&decline, 0, sizeof(decline));
+  decline.message_id = message_id;
+  decline.accepted = 0;
+  memcpy(&decline.holder, &network->authority->local_id, sizeof(node_id_t));
+  memcpy(decline.block_hash, block_hash, 32);
+  decline.replicas_remaining = 0;
+  decline.path_len = 0;
+  decline.latency_ms = 0;
+  peer_connection_t* reply_peer = connection_manager_lookup(&network->conn_mgr, reply_to);
+  if (reply_peer != NULL) {
+    cbor_item_t* cbor = wire_store_block_response_encode(&decline);
+    conn_state_send(network, reply_peer, cbor);
+    cbor_decref(&cbor);
+    if (network->log != NULL) {
+      message_log_record(network->log, WIRE_STORE_BLOCK_RESPONSE, MSG_DIRECTION_SENT,
+                         reply_to, message_id, block_hash,
+                         3, &network->hebbian);
+    }
+  }
+}
+
 static void network_handle_request_timeout_tick(network_t* network,
                                                  message_t* msg) {
   (void)msg;
@@ -3842,6 +4031,11 @@ static void network_handle_request_timeout_tick(network_t* network,
       store_idx++;
     }
   }
+
+  // Sweep store_ack_pending (Phase 1 §1.3) — an expired pending accept
+  // reply is removed WITHOUT a reply (silence): the origin's own deadline
+  // sweep reports the actual acks.
+  network_store_ack_pending_sweep(network, now_ms);
 }
 
 // --- Content verification + reputation at network receive sites (Task 6) ---
@@ -5767,7 +5961,40 @@ static void network_handle_store_block(network_t* network, message_t* msg) {
         }
       }
 
-      // If replicas_needed > 0, forward to next hops
+      /* Phase 1 §1.3 (truthful storage): the accept reply is deferred to the
+         CACHE_PUT_RESULT callback — "accepted" must imply verified local
+         commitment, i.e. the cache write completed. With no carried bytes
+         (announce-only) or with verification failed (bad-block penalty ran
+         above) there is nothing to commit, so we decline immediately and
+         stay terminal: no forwarding, no wanted-list delivery, no
+         accept-side learning — the declined branch below behaves the same. */
+      if (block == NULL) {
+        const node_id_t* decline_reply_to = &store->path[0];
+        if (store->path_len > 0) {
+          decline_reply_to = &store->path[store->path_len - 1];
+        }
+        network_send_store_decline(network, store->message_id,
+                                   store->block_hash, decline_reply_to);
+        break;
+      }
+
+      /* Accepted with verified bytes: record the accept-reply context keyed
+         by the store's message_id (sub-forwards repeat the parent's id, so
+         append dedups). The reply itself is sent from CACHE_PUT_RESULT once
+         the put completes; replicas_remaining is the post-decrement value
+         this node would have reported, latency is measured from the store's
+         wire start_time. */
+      {
+        uint64_t now_ms = (uint64_t)time(NULL) * 1000;
+        network_store_ack_pending_append(network, store->message_id,
+                                         store->block_hash,
+                                         &network->authority->local_id,
+                                         state.path, state.path_len,
+                                         store->block_fib,
+                                         (uint8_t)state.replicas_needed,
+                                         store->start_time, now_ms);
+      }
+
       if (state.replicas_needed > 0 && next_hop_count > 0) {
         for (size_t hop = 0; hop < next_hop_count; hop++) {
           wire_store_block_t* forward = get_clear_memory(sizeof(wire_store_block_t));
@@ -5863,93 +6090,25 @@ static void network_handle_store_block(network_t* network, message_t* msg) {
         DESTROY(block, block);
       }
 
-      // Apply Hebbian learning: the accepting node strengthens weight toward
-      // the immediate predecessor that sent this block
-      {
-        const node_id_t* predecessor = &store->path[0];
-        if (store->path_len > 0) {
-          predecessor = &store->path[store->path_len - 1];
-        }
-        uint64_t now_ms = (uint64_t)time(NULL) * 1000;
-        uint64_t latency_ms = (now_ms > state.start_time_ms)
-            ? (now_ms - state.start_time_ms) : 0;
-        float delta_w = hebbian_compute_delta((float)latency_ms, HEBBIAN_STORE_BLOCK_EXHALE_MULTIPLIER);
-        hebbian_frequency(&network->hebbian, predecessor, delta_w);
-        network_sync_hebbian_to_rings(network);
-      }
-
-      // Respond with StoreBlockResponse(accepted=true) to the sender
-      {
-        wire_store_block_response_t accept_resp;
-        memset(&accept_resp, 0, sizeof(accept_resp));
-        accept_resp.message_id = store->message_id;
-        accept_resp.accepted = 1;
-        memcpy(&accept_resp.holder, &network->authority->local_id, sizeof(node_id_t));
-        memcpy(accept_resp.block_hash, store->block_hash, 32);
-        accept_resp.replicas_remaining = (uint8_t)state.replicas_needed;
-
-        // Build response path: incoming path + self
-        uint8_t resp_path_len = state.path_len;
-        if (resp_path_len < WIRE_MAX_PATH) {
-          memcpy(&accept_resp.path[resp_path_len], &network->authority->local_id, sizeof(node_id_t));
-          resp_path_len++;
-        }
-        memcpy(accept_resp.path, state.path, state.path_len * sizeof(node_id_t));
-        accept_resp.path_len = resp_path_len;
-
-        uint64_t now_ms = (uint64_t)time(NULL) * 1000;
-        accept_resp.latency_ms = (now_ms > state.start_time_ms)
-            ? (uint64_t)(now_ms - state.start_time_ms) : 0;
-
-        const node_id_t* reply_to = &store->path[0];
-        if (store->path_len > 0) {
-          reply_to = &store->path[store->path_len - 1];
-        }
-        peer_connection_t* reply_peer = connection_manager_lookup(&network->conn_mgr, reply_to);
-        if (reply_peer != NULL) {
-          cbor_item_t* cbor = wire_store_block_response_encode(&accept_resp);
-          conn_state_send(network, reply_peer, cbor);
-          cbor_decref(&cbor);
-          if (network->log != NULL) {
-            message_log_record(network->log, WIRE_STORE_BLOCK_RESPONSE, MSG_DIRECTION_SENT,
-                               reply_to, store->message_id, store->block_hash,
-                               0, &network->hebbian);
-          }
-        }
-      }
+      /* No accept reply here (Phase 1 §1.3): the accept response is built
+         and sent from the CACHE_PUT_RESULT callback once the cache write
+         completed, using the context recorded in the store-ack pending
+         table. The accept-side Hebbian strengthen moved there too — the
+         predecessor is learned only after a verified commitment. */
       break;
     }
 
     case STORE_BLOCK_DECLINED:
     case STORE_BLOCK_MAX_HOPS_REACHED: {
-      // Decline — respond with StoreBlockResponse(accepted=false)
-      {
-        wire_store_block_response_t decline;
-        memset(&decline, 0, sizeof(decline));
-        decline.message_id = store->message_id;
-        decline.accepted = 0;
-        memcpy(&decline.holder, &network->authority->local_id, sizeof(node_id_t));
-        memcpy(decline.block_hash, store->block_hash, 32);
-        decline.replicas_remaining = 0;
-        decline.path_len = 0;
-        decline.latency_ms = 0;
-        // Reply to sender: last node in path, or original_source
-        const node_id_t* reply_to = &store->path[0];
-        if (store->path_len > 0) {
-          reply_to = &store->path[store->path_len - 1];
-        }
-        peer_connection_t* reply_peer = connection_manager_lookup(&network->conn_mgr, reply_to);
-        if (reply_peer != NULL) {
-          cbor_item_t* cbor = wire_store_block_response_encode(&decline);
-          conn_state_send(network, reply_peer, cbor);
-          cbor_decref(&cbor);
-        if (network->log != NULL) {
-          message_log_record(network->log, WIRE_STORE_BLOCK_RESPONSE, MSG_DIRECTION_SENT,
-                             reply_to, store->message_id, store->block_hash,
-                             3, &network->hebbian);
-        }
-        }
+      // Decline — respond with StoreBlockResponse(accepted=false) to the
+      // sender (the shared decline builder; Phase 1 §1.3 also uses it for
+      // the verify-failure / absent-bytes accept-branch decline).
+      const node_id_t* decline_reply_to = &store->path[0];
+      if (store->path_len > 0) {
+        decline_reply_to = &store->path[store->path_len - 1];
       }
+      network_send_store_decline(network, store->message_id,
+                                 store->block_hash, decline_reply_to);
       break;
     }
 
@@ -8659,6 +8818,61 @@ void network_dispatch(void* state, message_t* msg) {
       if (result->result == CACHE_PUT_EXISTS && result->promoted &&
           result->hash != NULL) {
         network_rank_advertise(network, result->hash, result->fib);
+      }
+      /* Phase 1 §1.3 (truthful storage): a completed put finishes the
+         deferred accept reply of an incoming store. Matched by hash BYTES
+         (the put result carries no message id). Collision caveat: two
+         concurrently pending accepts for the SAME hash bytes cannot be
+         told apart here — one commitment answers BOTH receipts, processed
+         oldest-first; the put did succeed, so an accept per receipt is
+         still truthful. Put results for non-store sites (find-serve,
+         announce paths) match no pending and fall through. A NULL hash
+         (capacity/put-group rejections) matches nothing — its pending
+         simply sweeps to silence. */
+      if (result->hash != NULL && result->hash->size >= 32) {
+        size_t index = 0;
+        while (index < network->store_ack_pending_count) {
+          if (memcmp(network->store_ack_pending[index].block_hash,
+                     result->hash->data, 32) != 0) {
+            index++;
+            continue;
+          }
+          store_ack_pending_t pending;
+          network_store_ack_pending_take(network, index, &pending);
+          if (result->result == CACHE_PUT_NEW ||
+              result->result == CACHE_PUT_EXISTS) {
+            /* Verified local commitment: emit the deferred accept reply. */
+            network_store_send_accept(network, &pending);
+            // Apply Hebbian learning: the accepting node strengthens weight
+            // toward the immediate predecessor that pushed the block —
+            // learned only after the verified commitment (moved here from
+            // the ACCEPTED branch of network_handle_store_block).
+            {
+              const node_id_t* predecessor = &pending.path[0];
+              if (pending.path_len > 0) {
+                predecessor = &pending.path[pending.path_len - 1];
+              }
+              uint64_t now_ms = (uint64_t)time(NULL) * 1000;
+              uint64_t latency_ms = (now_ms > pending.start_time_ms)
+                  ? (now_ms - pending.start_time_ms) : 0;
+              float delta_w = hebbian_compute_delta((float)latency_ms,
+                  HEBBIAN_STORE_BLOCK_EXHALE_MULTIPLIER);
+              hebbian_frequency(&network->hebbian, predecessor, delta_w);
+              network_sync_hebbian_to_rings(network);
+            }
+          } else {
+            /* CACHE_PUT_ERROR / CACHE_PUT_FULL — the write failed, so the
+               block was NOT committed: decline (accepted=0,
+               replicas_remaining=0) instead of accepting. */
+            const node_id_t* decline_to = &pending.path[0];
+            if (pending.path_len > 0) {
+              decline_to = &pending.path[pending.path_len - 1];
+            }
+            network_send_store_decline(network, pending.message_id,
+                                       pending.block_hash, decline_to);
+          }
+          /* Don't advance — the take shifted a new entry into this slot. */
+        }
       }
       break;
     }
