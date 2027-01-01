@@ -205,3 +205,67 @@ void wanted_list_prune_requester(wanted_list_t* wl, const actor_t* actor) {
     }
   }
 }
+
+/* Phase 2 (§2.4, wanted_list.h). The no-entry/over-capacity paths leave the
+   child table EMPTY (child_count == 0, legacy flat mode) rather than a
+   partial table — a partial table could never reach
+   child_terminal_count >= child_count for the dropped branches and would
+   strand the search until the deadline sweep. Duplicate child ids (not
+   produced by today's routing, defensive) collapse into one slot. */
+void wanted_list_record_children(wanted_list_t* wl, buffer_t* hash,
+                                 const node_id_t* child_ids,
+                                 uint8_t child_count) {
+  if (wl == NULL || hash == NULL || child_ids == NULL) return;
+  wanted_entry_t* entry = wanted_list_find(wl, hash);
+  if (entry == NULL) return;
+  if (child_count == 0 || child_count > WANTED_CHILDREN_MAX) {
+    /* Flat fallback (wanted_list.h): empty table keeps the legacy
+       threshold; also clears a stale table from an earlier fan-out. */
+    entry->child_count = 0;
+    entry->child_terminal_count = 0;
+    return;
+  }
+  entry->child_count = 0;
+  entry->child_terminal_count = 0;
+  for (uint8_t index = 0; index < child_count; index++) {
+    const node_id_t* candidate = &child_ids[index];
+    bool already_recorded = false;
+    for (uint8_t slot = 0; slot < entry->child_count; slot++) {
+      if (node_id_equals(&entry->children[slot], candidate)) {
+        already_recorded = true;
+        break;
+      }
+    }
+    if (already_recorded) continue;
+    entry->children[entry->child_count] = *candidate;
+    entry->child_terminal[entry->child_count] = 0;
+    entry->child_count++;
+  }
+}
+
+/* Phase 2 (§2.4, wanted_list.h): mark one recorded child terminal.
+   Idempotent — a re-arrival from an already-terminal subtree returns true
+   without re-marking, keeping the arrival attributed to that child instead
+   of counting against the legacy flat threshold. */
+bool wanted_list_mark_child_terminal(wanted_list_t* wl, buffer_t* hash,
+                                     const node_id_t* child_id) {
+  if (wl == NULL || hash == NULL || child_id == NULL) return false;
+  wanted_entry_t* entry = wanted_list_find(wl, hash);
+  if (entry == NULL || entry->child_count == 0) return false;
+  for (uint8_t slot = 0; slot < entry->child_count; slot++) {
+    if (!node_id_equals(&entry->children[slot], child_id)) continue;
+    if (!entry->child_terminal[slot]) {
+      entry->child_terminal[slot] = 1;
+      entry->child_terminal_count++;
+    }
+    return true;
+  }
+  /* Unknown child — not attributed; the caller falls back to the flat
+     threshold. */
+  return false;
+}
+
+bool wanted_list_children_all_terminal(wanted_entry_t* entry) {
+  if (entry == NULL || entry->child_count == 0) return false;
+  return entry->child_terminal_count >= entry->child_count;
+}

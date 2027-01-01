@@ -9,11 +9,18 @@
 #include "../Actor/actor.h"
 #include "../Buffer/buffer.h"
 #include "../Streams/stream.h"
+#include "node_id.h"
 #include <stdint.h>
 #include <stdbool.h>
 
 #define WANTED_BLOOM_SIZE       4096
 #define WANTED_BLOOM_HASHES     3
+
+/* Phase 2 (§2.4): the per-immediate-child table capacity on a wanted
+   entry. The origin's fan-out (FIND_BLOCK_FORWARD_FANOUT) is well below
+   this; a fan-out wider than the table (defensive — not reachable today)
+   leaves child_count == 0, which keeps the legacy flat threshold. */
+#define WANTED_CHILDREN_MAX     4
 
 typedef struct wanted_requester_t {
   actor_t*  actor;
@@ -45,6 +52,17 @@ typedef struct wanted_entry_t {
   uint8_t  verify_only;
   uint8_t  fanout_count;      /* # of next-hops the origin fanned out to */
   uint8_t  not_found_count;   /* # of not-found responses received */
+  /* Phase 2 (§2.4): per-immediate-child branch terminals. `children[]`
+     holds the direct next hops the origin's fan-out actually reached
+     (one slot per unique hop); the origin marks a child terminal when
+     ITS subtree's not-found relays back (response->path[1]). The flat
+     `fanout_count`/`not_found_count` counters above remain as the
+     fallback for entries with no recorded children — pathless or
+     over-capacity fan-outs — which keep the legacy threshold exactly. */
+  node_id_t children[WANTED_CHILDREN_MAX];
+  uint8_t   child_terminal[WANTED_CHILDREN_MAX]; /* per-slot terminal flag */
+  uint8_t   child_count;          /* # of recorded children (0 = flat mode) */
+  uint8_t   child_terminal_count; /* children whose subtree has failed */
   struct wanted_entry_t* next;
 } wanted_entry_t;
 
@@ -105,5 +123,39 @@ void wanted_list_prune_requester(wanted_list_t* wl, const actor_t* actor);
    Returns the number of entries swept. See audit #5/#9. */
 size_t wanted_list_sweep(wanted_list_t* wl, uint64_t now_ms,
                          wanted_list_sweep_cb cb, void* user_data);
+
+/* Phase 2 (§2.4): record the immediate children the origin's fan-out
+   actually reached (the ids whose find send returned 0) on the entry for
+   `hash`. Up to WANTED_CHILDREN_MAX unique ids are recorded in arrival
+   order; duplicate ids collapse into one slot and the terminal flags are
+   zeroed (fresh fan-out). If `child_count` exceeds the table capacity (or
+   is 0) the entry's child table is left EMPTY, which keeps the legacy flat
+   threshold (0 children recorded = flat mode). The call REPLACES the
+   entry's child table (the forwarding case calls it once, right after the
+   entry's fanout_count is set). Same thread as all other wanted_list
+   mutation. */
+void wanted_list_record_children(wanted_list_t* wl, buffer_t* hash,
+                                 const node_id_t* child_ids,
+                                 uint8_t child_count);
+
+/* Phase 2 (§2.4): mark the immediate child `child_id` terminal on the
+   entry for `hash` — its subtree has reported not-found back to the
+   origin. Returns true when `child_id` is among the entry's recorded
+   children: the branch is terminal now (first arrival) or already was
+   (an idempotent re-arrival — a subtree may relay more than one not-found
+   for distinct dead-end branches, and every one of them must stay
+   attributed to that child instead of falling back to the flat counter).
+   Returns false when there is nothing to mark against — no entry, no
+   recorded children (flat mode), or a `child_id` the fan-out never sent
+   to (relay-reshaped path): the caller then applies the legacy flat
+   threshold. Same thread as all other wanted_list mutation. */
+bool wanted_list_mark_child_terminal(wanted_list_t* wl, buffer_t* hash,
+                                     const node_id_t* child_id);
+
+/* Phase 2 (§2.4): true when the entry has recorded children and every one
+   of them is terminal — the origin's failing condition for entries in
+   child mode. Always false for a flat-mode entry (child_count == 0) or a
+   NULL entry. Same thread as all other wanted_list read/mutation. */
+bool wanted_list_children_all_terminal(wanted_entry_t* entry);
 
 #endif // OFFS_WANTED_LIST_H

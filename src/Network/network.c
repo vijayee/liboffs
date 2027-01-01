@@ -1207,6 +1207,10 @@ static void network_local_find_resume(network_t* network, buffer_t* hash,
       // fanout_count would deadlock the request (not_found_count could never
       // reach fanout_count). Instead, only count successful sends.
       size_t reachable_hops = 0;
+      /* Phase 2 (§2.4): the ids the sends actually reached become the
+         wanted entry's per-immediate-child table (capped; overflow keeps
+         the legacy flat threshold). */
+      node_id_t reachable_hops_ids[FIND_BLOCK_FORWARD_FANOUT];
       for (size_t hop = 0; hop < next_hop_count; hop++) {
         wire_find_block_t* forward = get_clear_memory(sizeof(wire_find_block_t));
         if (forward == NULL) continue;
@@ -1229,6 +1233,10 @@ static void network_local_find_resume(network_t* network, buffer_t* hash,
                               ? conn_state_send(network, next_peer, cbor)
                               : -1;
         if (send_result == 0) {
+          if (reachable_hops < FIND_BLOCK_FORWARD_FANOUT) {
+            memcpy(&reachable_hops_ids[reachable_hops], &next_hops[hop],
+                   sizeof(node_id_t));
+          }
           reachable_hops++;
           /* Phase 0 churn: the origin's own forward — bump hops_forwarded
              on the open lookup record (observation only). */
@@ -1300,6 +1308,19 @@ static void network_local_find_resume(network_t* network, buffer_t* hash,
       if (entry != NULL) {
         entry->fanout_count = (uint8_t)reachable_hops;
         entry->not_found_count = 0;
+        /* Phase 2 (§2.4): record the reached immediate children so the
+           origin fails only when EVERY child subtree has reported
+           not-found, not on a flat count that one subtree's multiple dead
+           ends can satisfy while a live sibling branch is still searching.
+           The fan-out has at most FIND_BLOCK_FORWARD_FANOUT hops (the
+           routing layer fills next_hops to that many), so the ids array
+           always covers reachable_hops; a fan-out wider than the child
+           table (defensive — WANTED_CHILDREN_MAX > FIND_BLOCK_FORWARD_FANOUT)
+           would clear the table and keep the legacy flat threshold
+           (record_children, wanted_list.h). */
+        wanted_list_record_children(network->wanted_list, hash,
+                                    reachable_hops_ids,
+                                    (uint8_t)reachable_hops);
       }
       break;
     }
@@ -5681,16 +5702,47 @@ static void network_handle_find_block_response(network_t* network, message_t* ms
             // Stale or forged not-found — skip counting; fall through to
             // buffer_destroy below. The search continues for other branches.
           } else {
-            entry->not_found_count++;
-            // Fail only after all branches report not-found (or the timeout
-            // sweep expires). A dead-end neighbor's not-found no longer
-            // aborts a still-live search before a live branch's found=1
-            // arrives (audit #10). fanout_count was set by the forwarding
-            // loop to the reachable hop count (audit #9), so the threshold
-            // is achievable. If fanout_count is 0 (e.g., the entry was added
-            // but the forwarding case didn't set it — defensively), the
-            // first not-found fails immediately, matching the old behavior.
-            if (entry->not_found_count >= entry->fanout_count) {
+            /* Phase 2 (§2.4): per-immediate-child aggregation. The response's
+               path rides end-to-end with the origin at path[0] (self_index
+               == 0 above), so path[1] is the immediate child whose SUBTREE
+               is reporting not-found. Attribute the arrival to that branch:
+               mark it terminal (idempotent — a subtree can relay several
+               dead-end not-founds, and every one of them stays attributed
+               to its child instead of counting against the flat counter)
+               and fail only when ALL recorded children's subtrees have
+               reported, so one subtree's multiple dead ends no longer abort
+               a still-live sibling branch before its found=1 arrives.
+               Fallback rule (must not deadlock): an arrival that cannot be
+               attributed to a recorded child — pathless response, a fan-out
+               with no recorded children (over the table capacity), or a
+               path[1] the origin's fan-out never sent to (relay-reshaped
+               path) — cannot clear a branch, so it keeps the legacy flat
+               threshold exactly: not_found_count vs fanout_count decides as
+               before (audit #10; fanout_count was set to the reachable hop
+               count, audit #9 — the threshold is achievable; fanout_count
+               == 0 fails on the first not-found). Every arrival therefore
+               has a termination path — all-children, flat threshold, or the
+               30s deadline sweep, which remains the bound for a branch that
+               never answers at all.
+               Task A interplay: the dedup drop only fires on REPEAT
+               arrivals of a find — the first arrival always forwards — so
+               every recorded child's subtree exists and can still report;
+               a dropped dup cannot kill a branch's not-found duty. The
+               found path is unchanged. */
+            bool search_failed;
+            if (entry->child_count > 0 && response->path_len >= 2 &&
+                wanted_list_mark_child_terminal(network->wanted_list, hash_buf,
+                                                &response->path[1])) {
+              /* Attributed to a recorded child — terminal now, or already
+                 terminal from an earlier dead end of the same subtree.
+                 Either way this arrival does not touch the flat counter. */
+              search_failed = wanted_list_children_all_terminal(entry);
+            } else {
+              /* Unattributed arrival — legacy flat counting. */
+              entry->not_found_count++;
+              search_failed = entry->not_found_count >= entry->fanout_count;
+            }
+            if (search_failed) {
               /* Phase 0 churn: capture the bound nonce BEFORE the remove —
                  wanted_list_remove frees the entry struct. */
               uint64_t bound_message_id = entry->message_id;

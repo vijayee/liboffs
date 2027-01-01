@@ -370,6 +370,211 @@ TEST(WantedListTimeout, ZeroFanoutCountFailsOnFirstNotFound) {
   buffer_destroy(hash);
   wanted_list_destroy(wl);
 }
+/* Phase 2 (§2.4) per-immediate-child branch terminals. The origin records
+   the next hops its fan-out reached (wanted_list_record_children) and marks a
+   child terminal when ITS subtree's not-found relays back
+   (wanted_list_mark_child_terminal). The threshold then becomes
+   child_terminal_count >= child_count; entries with no recorded children
+   keep the legacy flat not_found_count >= fanout_count path (covered by
+   the Task 4 tests above, which never touch the child table). */
+
+namespace {
+static node_id_t make_child_id(uint8_t tag) {
+  node_id_t id;
+  memset(&id, 0, sizeof(id));
+  memset(id.hash, tag, NODE_ID_HASH_SIZE);
+  return id;
+}
+}  // namespace
+
+TEST(WantedListTimeout, ChildrenAddDedupsDuplicateIds) {
+  wanted_list_t* wl = wanted_list_create();
+  uint8_t hash_data[32];
+  memset(hash_data, 0x91, 32);
+  buffer_t* hash = make_hash(hash_data, 32);
+  actor_t actor1;
+  memset(&actor1, 0, sizeof(actor1));
+  wanted_list_add(wl, hash, &actor1, nullptr, 0, 0);
+  wanted_entry_t* entry = wanted_list_get(wl, hash);
+  ASSERT_NE(entry, nullptr);
+
+  /* Same child twice — routing should never do this, but the helper must
+     not double-record it: 2 unique slots from a 3-slot arrival list. */
+  node_id_t first = make_child_id(0x01);
+  node_id_t second = make_child_id(0x02);
+  node_id_t reached[] = {first, second, first};
+  wanted_list_record_children(wl, hash, reached, 3);
+  EXPECT_EQ(entry->child_count, (uint8_t)2);
+  EXPECT_TRUE(node_id_equals(&entry->children[0], &first));
+  EXPECT_TRUE(node_id_equals(&entry->children[1], &second));
+  /* Fresh table: nothing terminal yet. */
+  EXPECT_EQ(entry->child_terminal_count, (uint8_t)0);
+
+  buffer_destroy(hash);
+  wanted_list_destroy(wl);
+}
+
+TEST(WantedListTimeout, ChildrenAddOverCapacityFallsBackToFlat) {
+  wanted_list_t* wl = wanted_list_create();
+  uint8_t hash_data[32];
+  memset(hash_data, 0x92, 32);
+  buffer_t* hash = make_hash(hash_data, 32);
+  actor_t actor1;
+  memset(&actor1, 0, sizeof(actor1));
+  wanted_list_add(wl, hash, &actor1, nullptr, 0, 0);
+  wanted_entry_t* entry = wanted_list_get(wl, hash);
+  ASSERT_NE(entry, nullptr);
+
+  /* A fan-out wider than the table (defensive — unreachable with today's
+     FIND_BLOCK_FORWARD_FANOUT) must NOT leave a partial table: a child
+     whose slot never got recorded could never be marked terminal and
+     would strand the search until the deadline sweep. child_count stays
+     0, which keeps the legacy flat threshold. */
+  node_id_t reached[WANTED_CHILDREN_MAX + 1];
+  for (size_t index = 0; index < WANTED_CHILDREN_MAX + 1; index++) {
+    reached[index] = make_child_id((uint8_t)(0x10 + index));
+  }
+  wanted_list_record_children(wl, hash, reached, WANTED_CHILDREN_MAX + 1);
+  EXPECT_EQ(entry->child_count, (uint8_t)0);
+  EXPECT_EQ(entry->child_terminal_count, (uint8_t)0);
+
+  /* Exactly at capacity records every slot. */
+  wanted_list_record_children(wl, hash, reached, WANTED_CHILDREN_MAX);
+  EXPECT_EQ(entry->child_count, (uint8_t)WANTED_CHILDREN_MAX);
+
+  buffer_destroy(hash);
+  wanted_list_destroy(wl);
+}
+
+TEST(WantedListTimeout, ChildMarkTerminalDedupsSameChild) {
+  wanted_list_t* wl = wanted_list_create();
+  uint8_t hash_data[32];
+  memset(hash_data, 0x93, 32);
+  buffer_t* hash = make_hash(hash_data, 32);
+  actor_t actor1;
+  memset(&actor1, 0, sizeof(actor1));
+  wanted_list_add(wl, hash, &actor1, nullptr, 0, 0);
+  wanted_entry_t* entry = wanted_list_get(wl, hash);
+  ASSERT_NE(entry, nullptr);
+
+  node_id_t first = make_child_id(0x21);
+  node_id_t second = make_child_id(0x22);
+  node_id_t third = make_child_id(0x23);
+  node_id_t reached[] = {first, second, third};
+  wanted_list_record_children(wl, hash, reached, 3);
+  EXPECT_EQ(entry->child_count, (uint8_t)3);
+
+  /* Two dead-end not-founds from the same subtree relay back with the
+     same path[1]: only the first marks the branch terminal. */
+  EXPECT_TRUE(wanted_list_mark_child_terminal(wl, hash, &first));
+  EXPECT_TRUE(wanted_list_mark_child_terminal(wl, hash, &first));  /* idempotent */
+  EXPECT_EQ(entry->child_terminal_count, (uint8_t)1);
+
+  EXPECT_TRUE(wanted_list_mark_child_terminal(wl, hash, &second));
+  EXPECT_EQ(entry->child_terminal_count, (uint8_t)2);
+
+  buffer_destroy(hash);
+  wanted_list_destroy(wl);
+}
+
+TEST(WantedListTimeout, ChildThresholdAllChildrenTerminal) {
+  wanted_list_t* wl = wanted_list_create();
+  uint8_t hash_data[32];
+  memset(hash_data, 0x94, 32);
+  buffer_t* hash = make_hash(hash_data, 32);
+  actor_t actor1;
+  memset(&actor1, 0, sizeof(actor1));
+  wanted_list_add(wl, hash, &actor1, nullptr, 0, 0);
+  wanted_entry_t* entry = wanted_list_get(wl, hash);
+  ASSERT_NE(entry, nullptr);
+
+  node_id_t branch_ids[] = {make_child_id(0x31), make_child_id(0x32),
+                            make_child_id(0x33)};
+  wanted_list_record_children(wl, hash, branch_ids, 3);
+
+  /* Mirror the network handler's child-mode threshold: each subtree's
+     not-found marks its branch, and the search fails only when the last
+     branch reports — even though another branch's extra dead ends pushed
+     the flat counter past fanout_count earlier. */
+  for (uint8_t branch = 0; branch < 3; branch++) {
+    wanted_list_mark_child_terminal(wl, hash, &branch_ids[branch]);
+    bool fail = (entry->child_terminal_count >= entry->child_count);
+    EXPECT_EQ(fail, branch == 2)
+        << "search must stay live until the last branch reports";
+    /* The flat counter would already have crossed the legacy threshold. */
+    entry->not_found_count++;
+    if (branch == 0) entry->not_found_count = 3; /* 2nd dead end in subtree A */
+  }
+  EXPECT_EQ(entry->not_found_count, (uint8_t)5);
+  EXPECT_EQ(entry->child_terminal_count, (uint8_t)3);
+  EXPECT_GE(entry->child_terminal_count, entry->child_count);
+  EXPECT_TRUE(wanted_list_children_all_terminal(entry));
+
+  buffer_destroy(hash);
+  wanted_list_destroy(wl);
+}
+
+TEST(WantedListTimeout, UnknownChildArrivalKeepsFlatFallback) {
+  wanted_list_t* wl = wanted_list_create();
+  uint8_t hash_data[32];
+  memset(hash_data, 0x95, 32);
+  buffer_t* hash = make_hash(hash_data, 32);
+  actor_t actor1;
+  memset(&actor1, 0, sizeof(actor1));
+  wanted_list_add(wl, hash, &actor1, nullptr, 0, 0);
+  wanted_entry_t* entry = wanted_list_get(wl, hash);
+  ASSERT_NE(entry, nullptr);
+
+  node_id_t first = make_child_id(0x41);
+  node_id_t reached[] = {first};
+  wanted_list_record_children(wl, hash, reached, 1);
+
+  /* A path[1] the origin's fan-out never sent to (relay-reshaped path):
+     mark_terminal must NOT mark anything and the count must be unchanged,
+     so the network handler falls back to the legacy flat threshold. */
+  node_id_t unknown_child = make_child_id(0x42);
+  EXPECT_FALSE(wanted_list_mark_child_terminal(wl, hash, &unknown_child));
+  EXPECT_EQ(entry->child_terminal_count, (uint8_t)0);
+
+  /* The handler's fallback branch: flat counting against fanout_count. */
+  entry->not_found_count++;
+  bool flat_fallback = true; /* unattributed arrival */
+  bool fail = (!flat_fallback && entry->child_count > 0)
+                  ? (entry->child_terminal_count >= entry->child_count)
+                  : (entry->not_found_count >= entry->fanout_count);
+  EXPECT_TRUE(fail);
+
+  buffer_destroy(hash);
+  wanted_list_destroy(wl);
+}
+
+TEST(WantedListTimeout, MarkTerminalOnFlatEntryAndNullSafety) {
+  wanted_list_t* wl = wanted_list_create();
+  uint8_t hash_data[32];
+  memset(hash_data, 0x96, 32);
+  buffer_t* hash = make_hash(hash_data, 32);
+  actor_t actor1;
+  memset(&actor1, 0, sizeof(actor1));
+  wanted_list_add(wl, hash, &actor1, nullptr, 0, 0);
+  wanted_entry_t* entry = wanted_list_get(wl, hash);
+  ASSERT_NE(entry, nullptr);
+  EXPECT_EQ(entry->child_count, (uint8_t)0);
+
+  /* child_count == 0 (flat mode entry): marking returns the current count
+     of 0 without marking and without touching the legacy counters — the
+     handler uses the flat path and these calls are pure no-ops. */
+  node_id_t some_child = make_child_id(0x51);
+  EXPECT_FALSE(wanted_list_mark_child_terminal(wl, hash, &some_child));
+  EXPECT_FALSE(wanted_list_mark_child_terminal(nullptr, hash, &some_child));
+  EXPECT_FALSE(wanted_list_mark_child_terminal(wl, nullptr, &some_child));
+  wanted_list_record_children(nullptr, hash, &some_child, 1);
+  wanted_list_record_children(wl, hash, nullptr, 1);
+  EXPECT_EQ(entry->child_count, (uint8_t)0);
+
+  buffer_destroy(hash);
+  wanted_list_destroy(wl);
+}
+
 /* Exhale verify mode: the flag is stored on the new entry AND propagated to
    an existing entry when a verify requester joins it (the re-store skip must
    survive a join from a stream-origin requester). */
