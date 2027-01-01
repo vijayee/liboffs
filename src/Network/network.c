@@ -8826,9 +8826,13 @@ void network_dispatch(void* state, message_t* msg) {
          told apart here — one commitment answers BOTH receipts, processed
          oldest-first; the put did succeed, so an accept per receipt is
          still truthful. Put results for non-store sites (find-serve,
-         announce paths) match no pending and fall through. A NULL hash
-         (capacity/put-group rejections) matches nothing — its pending
-         simply sweeps to silence. */
+         announce paths) match no pending and fall through. Every block
+         put — including CACHE_PUT_FULL (capacity/put-group rejections)
+         and CACHE_PUT_ERROR — now carries the block's hash on the result,
+         so the decline is emitted synchronously from the match above;
+         NULL is only the defensive case (no pending sweeps to silence,
+         a put failure with no hash cannot be answered and its pending
+         simply sweeps to silence). */
       if (result->hash != NULL && result->hash->size >= 32) {
         size_t index = 0;
         while (index < network->store_ack_pending_count) {

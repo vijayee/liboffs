@@ -307,8 +307,12 @@ void respiration_actor_dispatch(void* state, message_t* msg) {
         break;
       }
 
-      if (result->accepted) {
-        /* Block stored to peers — delete local copy */
+      /* Phase 1 §1.4 (truthful storage): defense in depth. Under truthful
+         semantics accepted ⟺ ≥1 distinct VERIFIED remote holder, so this
+         second check is redundant — but a local last copy is never deleted
+         based on an unverified or zero-remote claim, so gate the shed on
+         both the accepted flag and a positive remote-holder count. */
+      if (result->accepted && result->replicas >= 1) {
         cache_remove_payload_t* remove_payload = get_clear_memory(sizeof(cache_remove_payload_t));
         if (remove_payload != NULL) {
           remove_payload->hash = REFERENCE(actor->pending[found_index].hash, buffer_t);
