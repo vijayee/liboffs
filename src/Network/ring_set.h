@@ -43,6 +43,19 @@ net_node_t* ring_set_find_by_id(ring_set_t* set, const node_id_t* id);
 net_node_t* ring_set_find_closest(ring_set_t* set);
 bool ring_set_erase(ring_set_t* set, const node_id_t* id);
 
+/* Phase 3 §3.3: re-bin an already-ringed node onto a fresh latency
+   measurement. Finds the node across rings; absent -> -1 (the caller
+   decides whether to insert). Present -> the measurement is EWMA-mixed
+   into the node via net_node_update_latency (guarded: latency_ms <= 0 is
+   an invalid measurement and is a no-op returning the current ring
+   index). When the updated latency lands in a different ring the node is
+   erased from its current ring and pushed into the new one (primary,
+   else secondary); if the new ring is full the node is re-pushed into
+   its ORIGINAL list in the old ring — re-binning refreshes placement
+   only and never loses membership. Returns the node's ring index after
+   the call. */
+int ring_set_rebin(ring_set_t* set, const node_id_t* id, float latency_ms);
+
 bool ring_set_eligible_for_replacement(const ring_set_t* set, int ring_index);
 net_node_t* ring_set_promote_secondary(ring_set_t* set, int ring_index);
 

@@ -298,6 +298,9 @@ cJSON* health_data_to_json_ex(const health_data_t* data,
                             (double)churn->ring_admissions_unmeasured);
     cJSON_AddNumberToObject(churn_json, "ring_insert_dropped_full",
                             (double)churn->ring_insert_dropped_full);
+    /* Phase 3 §3.3: measurement re-bins that moved a node between rings. */
+    cJSON_AddNumberToObject(churn_json, "ring_rebins",
+                            (double)churn->ring_rebins);
     cJSON_AddNumberToObject(churn_json, "closest_cache_short_circuit",
                             (double)churn->closest_cache_short_circuit);
     cJSON_AddNumberToObject(churn_json, "found_dup_relays_dropped",

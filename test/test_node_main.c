@@ -842,7 +842,7 @@ static void handle_ring_cmd(int client_fd) {
    <route_rej_relay>|<route_rej_liveness>|<route_rej_other>|
    <ring_admissions_unmeasured>|<ring_insert_dropped_full>|
    <closest_cache_short_circuit>|<found_dup_relays_dropped>|
-   <find_cancels_sent>|<find_cancels_relayed>|
+   <find_cancels_sent>|<find_cancels_relayed>|<ring_rebins>|
    <lookup_records>|<store_records>
    with lookup records <msg_id>:<reason_char>:<hops>:<dups>; and store
    records <msg_id>:<reason_char>:<acks>:<decls>:<need>:<hops>; appended
@@ -864,7 +864,7 @@ static void handle_churn_cmd(int client_fd) {
                         "%s %llu|%llu|%llu|%llu|%llu|%llu|%llu|%llu|%llu|%llu|"
                         "%llu|%llu|%llu|%llu|%llu|%llu|%llu|%llu|%llu|%llu|"
                         "%llu|%llu|%llu|%llu|%llu|"
-                        "%llu|%llu|",
+                        "%llu|%llu|%llu|",
                         CTRL_RESP_CHURN,
                         (unsigned long long)churn->stats.find_requested,
                         (unsigned long long)churn->stats.find_hops_forwarded,
@@ -892,7 +892,8 @@ static void handle_churn_cmd(int client_fd) {
                         (unsigned long long)churn->stats.closest_cache_short_circuit,
                         (unsigned long long)churn->stats.found_dup_relays_dropped,
                         (unsigned long long)churn->stats.find_cancels_sent,
-                        (unsigned long long)churn->stats.find_cancels_relayed);
+                        (unsigned long long)churn->stats.find_cancels_relayed,
+                        (unsigned long long)churn->stats.ring_rebins);
   if (offset < 0) {
     send_response(client_fd, CTRL_RESP_ERROR " churn format failed");
     return;

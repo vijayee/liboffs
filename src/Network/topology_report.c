@@ -63,7 +63,8 @@ static cbor_item_t* churn_report_encode(const churn_metrics_stats_t* churn_stats
     "closest_cache_short_circuit",
     "found_dup_relays_dropped",
     "find_cancels_sent",       "find_cancels_relayed",
-    "seeks_sent",              "seek_offers_rx",
+    "ring_rebins",             "seeks_sent",
+    "seek_offers_rx",
     "rank_sends",              "ping_block_rx",
     "closest_nodes_rx",        "bg_rx_bytes",
     "bg_tx_bytes"};
@@ -84,6 +85,7 @@ static cbor_item_t* churn_report_encode(const churn_metrics_stats_t* churn_stats
     &churn_stats->found_dup_relays_dropped,
     &churn_stats->find_cancels_sent,
     &churn_stats->find_cancels_relayed,
+    &churn_stats->ring_rebins,
     &churn_stats->seeks_sent,               &churn_stats->seek_offers_rx,
     &churn_stats->rank_sends,               &churn_stats->ping_block_rx,
     &churn_stats->closest_nodes_rx,         &churn_stats->bg_rx_bytes,
@@ -91,7 +93,7 @@ static cbor_item_t* churn_report_encode(const churn_metrics_stats_t* churn_stats
   size_t churn_counter_count =
     sizeof(churn_counter_keys) / sizeof(churn_counter_keys[0]);
 
-  /* 33 uint64 counters above + the dup LRU occupancy appended last. */
+  /* 34 uint64 counters above + the dup LRU occupancy appended last. */
   cbor_item_t* churn_map = cbor_new_definite_map(churn_counter_count + 1);
   for (size_t churn_index = 0; churn_index < churn_counter_count; churn_index++) {
     bool added = cbor_map_add(churn_map, (struct cbor_pair){
@@ -369,6 +371,9 @@ static void _decode_churn_map(cbor_item_t* value,
     } else if (churn_key_len == 20 &&
                strncmp(churn_key, "find_cancels_relayed", 20) == 0) {
       metrics_out->churn.stats.find_cancels_relayed = decoded;
+    } else if (churn_key_len == 11 &&
+               strncmp(churn_key, "ring_rebins", 11) == 0) {
+      metrics_out->churn.stats.ring_rebins = decoded;
     } else if (churn_key_len == 10 &&
                strncmp(churn_key, "seeks_sent", 10) == 0) {
       metrics_out->churn.stats.seeks_sent = decoded;

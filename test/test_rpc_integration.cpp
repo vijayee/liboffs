@@ -144,6 +144,7 @@ struct ChurnCounters {
   uint64_t found_dup_relays_dropped = 0;
   uint64_t find_cancels_sent = 0;
   uint64_t find_cancels_relayed = 0;
+  uint64_t ring_rebins = 0;
   std::vector<std::string> records;
   /* Store-lifecycle records (6 colon-separated fields). */
   std::vector<std::string> store_records;
@@ -152,7 +153,7 @@ struct ChurnCounters {
 namespace {
 
 /* Parse the CHURN_RESP line emitted by handle_churn_cmd.
-   Format: CHURN_RESP <27 pipe-separated counters>|<msg_id_hex>:<reason_char>:
+   Format: CHURN_RESP <28 pipe-separated counters>|<msg_id_hex>:<reason_char>:
    <hops>:<dups>;...|<msg_id>:<reason_char>:<acks>:<decls>:<need>:<hops>;...
    — the record lists ride after the final pipe; store records carry 6
    colon-separated fields vs 4 for lookup records. */
@@ -168,7 +169,7 @@ ChurnCounters parse_churn_response(const std::string& response_text) {
   std::istringstream fields(payload);
   std::string field;
   for (int field_index = 0;
-       field_index < 27 && std::getline(fields, field, '|'); field_index++) {
+       field_index < 28 && std::getline(fields, field, '|'); field_index++) {
     uint64_t value = strtoull(field.c_str(), nullptr, 10);
     switch (field_index) {
       case 0: counters.find_requested = value; break;
@@ -198,6 +199,7 @@ ChurnCounters parse_churn_response(const std::string& response_text) {
       case 24: counters.found_dup_relays_dropped = value; break;
       case 25: counters.find_cancels_sent = value; break;
       case 26: counters.find_cancels_relayed = value; break;
+      case 27: counters.ring_rebins = value; break;
       default: break;
     }
   }

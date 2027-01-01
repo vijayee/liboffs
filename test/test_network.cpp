@@ -736,6 +736,153 @@ TEST(RingSetTest, InsertFailsWhenReplacementNotEligible) {
   ring_set_destroy(set);
 }
 
+// Phase 3 §3.3: a fresh measurement re-bins an already-ringed node. An
+// unmeasured node sits in the OUTERMOST ring; its first real RTT moves it to
+// the measured bin, and improved-or-worse later measurements keep moving it.
+// Membership never changes hands: exactly one ring holds the node after
+// every re-bin.
+static bool ringset_ring_holds(const ring_set_t* set, int ring_index,
+                               const node_id_t* id) {
+  if (ring_index < 0 || (size_t)ring_index >= set->ring_count) return false;
+  if (ring_find_by_id((ring_t*)&set->rings[ring_index], id) != NULL) return true;
+  return false;
+}
+
+TEST(RingSetTest, RebinMovesBetweenRings) {
+  ring_set_t* set = ring_set_create(RING_K, RING_M, RING_ALPHA);
+  ASSERT_NE(set, nullptr);
+  const int outermost = (int)set->ring_count - 1;
+
+  node_id_t id = {};
+  memset(id.hash, 0x66, NODE_ID_HASH_SIZE);
+  net_node_t* node = net_node_create(&id, 0x0A000001, 8080);
+  ASSERT_NE(node, nullptr);
+
+  // Unmeasured admission -> outermost ring.
+  ASSERT_EQ(ring_set_insert(set, node, 0), 0);
+  EXPECT_TRUE(ringset_ring_holds(set, outermost, &id));
+  EXPECT_FALSE(ringset_ring_holds(set, 0, &id));
+
+  // First measurement (1 ms = 1000 us) -> ring 0, moved out of the outermost.
+  int rebin_index = ring_set_rebin(set, &id, 1.0f);
+  EXPECT_EQ(rebin_index, 0);
+  EXPECT_EQ(node->latency_ms, 1.0f);
+  EXPECT_TRUE(ringset_ring_holds(set, 0, &id));
+  EXPECT_FALSE(ringset_ring_holds(set, outermost, &id));
+  EXPECT_EQ(ring_set_total_nodes(set), 1u);
+
+  // A later, worse measurement (20 ms) walks the node up to a higher ring.
+  // The EWMA (alpha 0.1) approaches 20 ms from below, so iterate: each call
+  // re-bins onto the current smoothed latency and the node converges into
+  // the highest ring below the 20 ms boundary (ring 2 at 4x beta).
+  int last_index = rebin_index;
+  for (int iteration = 0; iteration < 60; iteration++) {
+    last_index = ring_set_rebin(set, &id, 20.0f);
+  }
+  EXPECT_GT(last_index, 0);
+  EXPECT_TRUE(ringset_ring_holds(set, last_index, &id));
+  EXPECT_FALSE(ringset_ring_holds(set, 0, &id));
+  EXPECT_EQ(last_index, ring_set_get_ring_index(
+      set, (uint32_t)(node->latency_ms * 1000.0f)));
+  EXPECT_EQ(ring_set_total_nodes(set), 1u);
+
+  ring_set_clear_nodes(set);
+  ring_set_destroy(set);
+}
+
+// A node the rings do not hold is a no-op (-1): insertion stays the caller's
+// decision; only present members re-bin.
+TEST(RingSetTest, RebinAbsentNodeNoop) {
+  ring_set_t* set = ring_set_create(RING_K, RING_M, RING_ALPHA);
+  ASSERT_NE(set, nullptr);
+
+  node_id_t absent_id = {};
+  memset(absent_id.hash, 0x77, NODE_ID_HASH_SIZE);
+
+  EXPECT_EQ(ring_set_rebin(set, &absent_id, 1.0f), -1);
+  EXPECT_EQ(ring_set_total_nodes(set), 0u);
+
+  // A held node plus an absent id: the held one is untouched.
+  node_id_t id = {};
+  memset(id.hash, 0x88, NODE_ID_HASH_SIZE);
+  net_node_t* node = net_node_create(&id, 0x0A000002, 8080);
+  ASSERT_EQ(ring_set_insert(set, node, 3000), 0);
+  EXPECT_EQ(ring_set_rebin(set, &absent_id, 5.0f), -1);
+  EXPECT_EQ(ring_set_total_nodes(set), 1u);
+  EXPECT_EQ(node->latency_ms, 0.0f);  // no EWMA leak onto the wrong node
+
+  // Degenerate arguments are no-ops too, and a same-ring measurement
+  // (already-binned node, matching latency) returns the current index.
+  EXPECT_EQ(ring_set_rebin(nullptr, &id, 1.0f), -1);
+  EXPECT_EQ(ring_set_rebin(set, nullptr, 1.0f), -1);
+  EXPECT_EQ(ring_set_rebin(set, &id, 0.0f), 0);  // invalid measurement guard
+  EXPECT_EQ(ring_set_rebin(set, &id, 3.0f), 0);  // 3000 us stays in ring 0
+  EXPECT_EQ(node->latency_ms, 3.0f);
+  EXPECT_EQ(ring_set_total_nodes(set), 1u);
+
+  ring_set_clear_nodes(set);
+  ring_set_destroy(set);
+}
+
+// When the destination ring is full the move must not lose membership: the
+// node is restored to its ORIGINAL list in the old ring (primary came from
+// primary, secondary from secondary) and the old index is returned.
+TEST(RingSetTest, RebinKeepOnFullTargetRing) {
+  // Deliberately tiny rings: 1 primary slot + 1 secondary slot.
+  ring_set_t* set = ring_set_create(1, 1, 2);
+  ASSERT_NE(set, nullptr);
+  const int outermost = (int)set->ring_count - 1;
+  const int target_ring = ring_set_get_ring_index(set, 20000);  // 20 ms bucket
+
+  node_id_t id_traveller = {};
+  memset(id_traveller.hash, 0x99, NODE_ID_HASH_SIZE);
+  net_node_t* node_traveller = net_node_create(&id_traveller, 0x0A000001, 8080);
+  ASSERT_NE(node_traveller, nullptr);
+  ASSERT_EQ(ring_set_insert(set, node_traveller, 0), 0);  // outermost primary
+  EXPECT_TRUE(ringset_ring_holds(set, outermost, &id_traveller));
+
+  // Saturate the target ring: primary + secondary.
+  node_id_t id_f1 = {};
+  memset(id_f1.hash, 0x15, NODE_ID_HASH_SIZE);
+  net_node_t* node_f1 = net_node_create(&id_f1, 0x0A000002, 8080);
+  ASSERT_NE(node_f1, nullptr);
+  ASSERT_EQ(ring_set_insert(set, node_f1, 20000), 0);  // target primary
+  node_id_t id_f2 = {};
+  memset(id_f2.hash, 0x25, NODE_ID_HASH_SIZE);
+  net_node_t* node_f2 = net_node_create(&id_f2, 0x0A000003, 8080);
+  ASSERT_NE(node_f2, nullptr);
+  ASSERT_EQ(ring_set_insert(set, node_f2, 20000), 0);  // target secondary
+  ASSERT_EQ(ring_set_get_ring_index(set, 20000), target_ring);
+
+  // Re-bin onto exactly 20 ms: first EWMA sets the latency directly, the
+  // destination ring is full -> restore into the outermost ring untouched.
+  int rebin_index = ring_set_rebin(set, &id_traveller, 20.0f);
+  EXPECT_EQ(rebin_index, outermost);
+  EXPECT_EQ(ring_set_total_nodes(set), 3u);
+  EXPECT_TRUE(ringset_ring_holds(set, outermost, &id_traveller));
+  EXPECT_EQ(set->rings[outermost].primary.length, 1);  // restored to PRIMARY
+  EXPECT_EQ(set->rings[outermost].primary.data[0], node_traveller);
+  EXPECT_EQ(set->rings[target_ring].primary.length, 1);
+  EXPECT_EQ(set->rings[target_ring].secondary.length, 1);
+
+  // Same restore semantics for a node living in a SECONDARY slot.
+  node_id_t id_trav2 = {};
+  memset(id_trav2.hash, 0xA9, NODE_ID_HASH_SIZE);
+  net_node_t* node_trav2 = net_node_create(&id_trav2, 0x0A000004, 8080);
+  ASSERT_NE(node_trav2, nullptr);
+  // Push traveller2 into the outermost secondary (primary slot is taken).
+  ASSERT_EQ(ring_insert_secondary(&set->rings[outermost], node_trav2,
+                                  set->secondary_ring_size), 0);
+  int rebin2_index = ring_set_rebin(set, &id_trav2, 20.0f);
+  EXPECT_EQ(rebin2_index, outermost);
+  EXPECT_EQ(set->rings[outermost].secondary.length, 1);
+  EXPECT_EQ(set->rings[outermost].secondary.data[0], node_trav2);
+  EXPECT_EQ(ring_set_total_nodes(set), 4u);
+
+  ring_set_clear_nodes(set);
+  ring_set_destroy(set);
+}
+
 // === RingSetGetRandomNodes tests ===
 
 TEST(RingSetGetRandomNodes, EmptySetReturnsZero) {
@@ -1706,6 +1853,70 @@ TEST_F(StoreBlockTest, HighCapacityForwards) {
 
   net_node_destroy(node_a);
   net_node_destroy(node_b);
+}
+
+// Phase 3 §3.3: the dormant net_node_record_fail is live — three consecutive
+// recorded failures push a well-scoring peer past the StoreBlock
+// consecutive_fails gate (STORE_BLOCK_MAX_FAILS), so store_block_execute can
+// no longer select it as a next hop even though its capacity/weight alone
+// would qualify it.
+TEST_F(StoreBlockTest, RecordFailThriceExcludesPeerFromStoreForward) {
+  node_id_t id_a = {};
+  memset(id_a.hash, 0x10, NODE_ID_HASH_SIZE);
+  net_node_t* node_a = net_node_create(&id_a, 0x0A000001, 8080);
+  node_a->weight = 0.5f;
+  node_a->capacity = 0.3f;
+  node_a->availability = 0.9f;
+  node_a->latency_ms = 5.0f;
+  net_node_record_success(node_a);
+  ring_set_insert(rings, node_a, 3000);
+
+  // Before any recorded failure the peer is forwardable (mirrors
+  // HighCapacityForwards's single-candidate shape).
+  store_block_state_t state = {};
+  memset(state.block_hash, 0xAA, 32);
+  state.max_hops = 6;
+  net_node_t* next_hops[STORE_BLOCK_FORWARD_FANOUT];
+  size_t next_hop_count = 0;
+  store_block_result_e result = store_block_execute(
+      &eabf_table, NULL, rings, &local_id, 0.9f, NODE_PHASE_NEUTRAL,
+      &state, next_hops, &next_hop_count, NULL, 0);
+  ASSERT_EQ(result, STORE_BLOCK_FORWARDING);
+  ASSERT_EQ(next_hop_count, 1u);
+  ASSERT_EQ(next_hops[0], node_a);
+
+  // Three consecutive failures trip the gate...
+  net_node_record_fail(node_a);
+  net_node_record_fail(node_a);
+  net_node_record_fail(node_a);
+  EXPECT_EQ(node_a->consecutive_fails, 3u);
+
+  // ...and the ring scan skips the peer: no next hop is selectable.
+  store_block_state_t retry_state = {};
+  memset(retry_state.block_hash, 0xAA, 32);
+  retry_state.max_hops = 6;
+  net_node_t* retry_hops[STORE_BLOCK_FORWARD_FANOUT];
+  size_t retry_hop_count = 0;
+  result = store_block_execute(
+      &eabf_table, NULL, rings, &local_id, 0.9f, NODE_PHASE_NEUTRAL,
+      &retry_state, retry_hops, &retry_hop_count, NULL, 0);
+  EXPECT_NE(result, STORE_BLOCK_FORWARDING);
+  EXPECT_EQ(retry_hop_count, 0u);
+
+  // A success resets the gate and restores forwardability.
+  net_node_record_success(node_a);
+  store_block_state_t heal_state = {};
+  memset(heal_state.block_hash, 0xAA, 32);
+  heal_state.max_hops = 6;
+  net_node_t* heal_hops[STORE_BLOCK_FORWARD_FANOUT];
+  size_t heal_hop_count = 0;
+  result = store_block_execute(
+      &eabf_table, NULL, rings, &local_id, 0.9f, NODE_PHASE_NEUTRAL,
+      &heal_state, heal_hops, &heal_hop_count, NULL, 0);
+  EXPECT_EQ(result, STORE_BLOCK_FORWARDING);
+  EXPECT_EQ(heal_hop_count, 1u);
+
+  net_node_destroy(node_a);
 }
 
 // === RankBlock wire tests ===

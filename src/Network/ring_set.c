@@ -149,6 +149,69 @@ bool ring_set_erase(ring_set_t* set, const node_id_t* id) {
   return false;
 }
 
+/* Phase 3 §3.3: re-bin on a fresh measurement — see the header comment for
+   the full contract. Membership is never lost: if the destination ring is
+   full the node is restored to its ORIGINAL list in the old ring (the vec
+   just shrank by this node's splice, so the push back always has room). */
+int ring_set_rebin(ring_set_t* set, const node_id_t* id, float latency_ms) {
+  if (set == NULL || id == NULL) return -1;
+  for (size_t old_index = 0; old_index < set->ring_count; old_index++) {
+    ring_t* old_ring = &set->rings[old_index];
+    net_node_t* node = ring_find_by_id(old_ring, id);
+    if (node == NULL) continue;
+
+    bool was_primary = true;
+    for (int member_index = 0; member_index < old_ring->secondary.length;
+         member_index++) {
+      if (old_ring->secondary.data[member_index] == node) {
+        was_primary = false;
+        break;
+      }
+    }
+
+    /* latencies <= 0 are invalid measurements (see the header contract): a
+       strict no-op — the EWMA must not absorb them and placement must not
+       change just because the stored latency disagrees with the bin the
+       caller put the node in. */
+    if (latency_ms <= 0.0f) {
+      return (int)old_index;
+    }
+    net_node_update_latency(node, latency_ms);
+
+    /* Convert the refreshed EWMA back to us to pick the destination bin. */
+    float latency_us_f = node->latency_ms * 1000.0f;
+    if (!(latency_us_f > 0.0f)) {
+      latency_us_f = 0.0f;
+    }
+    if (latency_us_f > 4.0e9f) {
+      latency_us_f = 4.0e9f;
+    }
+    uint32_t latency_us = (uint32_t)latency_us_f;
+    int new_index = ring_set_get_ring_index(set, latency_us);
+    if (new_index == (int)old_index) {
+      return new_index;
+    }
+
+    ring_t* new_ring = &set->rings[new_index];
+    if (ring_erase(old_ring, id)) {
+      if (ring_insert_primary(new_ring, node, set->primary_ring_size) == 0 ||
+          ring_insert_secondary(new_ring, node, set->secondary_ring_size) == 0) {
+        return new_index;
+      }
+      /* Destination full — restore the old placement, original list. */
+      if (was_primary) {
+        ring_insert_primary(old_ring, node, (size_t)(old_ring->primary.length + 1));
+      } else {
+        ring_insert_secondary(old_ring, node, (size_t)(old_ring->secondary.length + 1));
+      }
+      return (int)old_index;
+    }
+    /* Unreachable: the node was found in old_ring above. */
+    return (int)old_index;
+  }
+  return -1;
+}
+
 bool ring_set_eligible_for_replacement(const ring_set_t* set, int ring_index) {
   if (set == NULL || ring_index < 0 || ring_index >= (int)set->ring_count) return false;
   const ring_t* ring = &set->rings[ring_index];

@@ -42,6 +42,7 @@ TEST(TopologyReport, ChurnCountersRoundTrip) {
   source->churn.stats.found_dup_relays_dropped = 6;
   source->churn.stats.find_cancels_sent = 2;
   source->churn.stats.find_cancels_relayed = 5;
+  source->churn.stats.ring_rebins = 12;
   source->churn.stats.seeks_sent = 10;
   source->churn.stats.seek_offers_rx = 12;
   source->churn.stats.rank_sends = 14;
@@ -85,6 +86,7 @@ TEST(TopologyReport, ChurnCountersRoundTrip) {
   EXPECT_EQ(decoded.churn.stats.found_dup_relays_dropped, 6u);
   EXPECT_EQ(decoded.churn.stats.find_cancels_sent, 2u);
   EXPECT_EQ(decoded.churn.stats.find_cancels_relayed, 5u);
+  EXPECT_EQ(decoded.churn.stats.ring_rebins, 12u);
   EXPECT_EQ(decoded.churn.stats.seeks_sent, 10u);
   EXPECT_EQ(decoded.churn.stats.seek_offers_rx, 12u);
   EXPECT_EQ(decoded.churn.stats.rank_sends, 14u);

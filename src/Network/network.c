@@ -270,6 +270,14 @@ static void _network_peer_request_complete(network_peer_request_t* request,
 static void _network_handle_peer_remove(network_t* network,
                                         network_peer_request_t* request) {
   connection_manager_remove(&network->conn_mgr, &request->node_id);
+  /* Phase 3 §3.3: remove (not demote) the peer from the rings on teardown.
+     Re-discovery re-inserts it with fresh measurements; a demote path can be
+     added if fleet churn shows rediscovery storms. ring_set_erase only
+     unlinks the pointer — the node object is destroyed here. */
+  net_node_t* leaving_node = ring_set_find_by_id(network->rings, &request->node_id);
+  if (ring_set_erase(network->rings, &request->node_id) && leaving_node != NULL) {
+    net_node_destroy(leaving_node);
+  }
   _network_peer_request_complete(request, 0);
 }
 
@@ -2795,6 +2803,43 @@ static void network_handle_ping(network_t* network, message_t* msg) {
   }
 }
 
+/* Phase 3 §3.3 (Task B): re-bin an already-ringed node onto a fresh latency
+   measurement. All three measurement hooks (ping RTT, closest-nodes ring
+   samples, measure-nodes samples) funnel through here; they run on the
+   network actor, so the ring scan + move is single-threaded. A node the
+   rings don't hold is left alone — admission (ring_set_insert) stays the
+   caller's decision at the salutation/find sites. The churn counter counts
+   only re-bins that actually moved the node into a different ring. */
+static void network_rebin_node_on_measurement(network_t* network,
+                                              const node_id_t* node_id,
+                                              float latency_ms) {
+  if (network->rings == NULL || latency_ms <= 0.0f) {
+    return;
+  }
+  net_node_t* node = ring_set_find_by_id(network->rings, node_id);
+  if (node == NULL) {
+    return;
+  }
+  /* Find the node's ACTUAL ring (its stored latency_ms may predate the bin
+     it was inserted into) so the counter only fires on a genuine move. */
+  int old_index = -1;
+  for (size_t ring_index = 0; ring_index < network->rings->ring_count;
+       ring_index++) {
+    if (ring_find_by_id(&network->rings->rings[ring_index], node_id) != NULL) {
+      old_index = (int)ring_index;
+      break;
+    }
+  }
+  if (old_index < 0) {
+    return;
+  }
+  int new_index = ring_set_rebin(network->rings, node_id, latency_ms);
+  if (new_index >= 0 && new_index != old_index &&
+      network->topology_metrics != NULL) {
+    network->topology_metrics->churn.stats.ring_rebins++;
+  }
+}
+
 static void network_handle_ping_response(network_t* network, message_t* msg) {
   wire_ping_response_t* response = (wire_ping_response_t*)msg->payload;
   if (response == NULL) return;
@@ -2822,6 +2867,11 @@ static void network_handle_ping_response(network_t* network, message_t* msg) {
   // Hebbian frequency update: responsive peers get weight increase
   float delta_w = hebbian_compute_delta(rtt_ms, 1.0f);
   hebbian_frequency(&network->hebbian, &response->sender_id, delta_w);
+
+  /* Phase 3 §3.3: a fresh ping RTT is a latency measurement — re-bin the
+     sender if the rings hold it and the measurement moved it across a bin
+     boundary. rtt_ms == 0 (echo clock skew) is not a measurement. */
+  network_rebin_node_on_measurement(network, &response->sender_id, (float)rtt_ms);
 }
 
 // --- PingBlock handler ---
@@ -3984,6 +4034,12 @@ static void network_handle_request_timeout_tick(network_t* network,
   }
   uint64_t now_ms = (uint64_t)time(NULL) * 1000;
 
+  /* Phase 3 §3.4: enforce the latency-cache freshness policy — entries older
+     than LATENCY_CACHE_TIMEOUT_MS (5s) are dropped so find/closest routing
+     never consults a stale RTT. The tick fires ~every second; the compaction
+     walk is O(cache occupancy) and cheapest done here rather than per get. */
+  latency_cache_evict_expired(network->latency_cache, now_ms);
+
   // Sweep wanted_list — the callback notifies each expired requester with a
   // found=0 result and frees the requester list.
   /* Prune peers that never really connected or went dark: run the
@@ -4147,6 +4203,10 @@ bool network_verify_and_penalize_bad_block(network_t* network,
         net_node_t* node = ring_set_find_by_id(network->rings, supplier);
         if (node != NULL) {
           node->last_seen_ms = now_ms;
+          /* Phase 3 §3.4: a verified good block is a peer success — resets
+             consecutive_fails and nudges availability, mirroring the
+             record_fail in the mismatch branch below. */
+          net_node_record_success(node);
         }
       }
     }
@@ -4168,6 +4228,10 @@ bool network_verify_and_penalize_bad_block(network_t* network,
       if (node != NULL) {
         node->last_seen_ms = now_ms;
         node->bad_blocks_received++;
+        /* Phase 3 §3.4: wire the dormant net_node_record_fail — a verified
+           bad block is a peer failure; consecutive_fails feeds the
+           store_block next-hop gate (STORE_BLOCK_MAX_FAILS). */
+        net_node_record_fail(node);
       }
     }
   }
@@ -4703,6 +4767,10 @@ static void network_handle_closest_nodes_response(network_t* network, message_t*
       float latency_ms = (float)response->ring_latencies_us[index] / 1000.0f;
       latency_cache_insert(network->latency_cache, &response->ring_nodes[index],
                            0, 0, latency_ms, now_ms);
+      /* Phase 3 §3.3: each ring sample is a latency measurement — re-bin
+         the sampled node onto it. */
+      network_rebin_node_on_measurement(network, &response->ring_nodes[index],
+                                        latency_ms);
     }
   }
 
@@ -4821,6 +4889,10 @@ static void network_handle_measure_nodes_response(network_t* network, message_t*
       float latency_ms = (float)response->latencies_us[index] / 1000.0f;
       latency_cache_insert(network->latency_cache, &response->targets[index],
                            0, 0, latency_ms, now_ms);
+      /* Phase 3 §3.3: each measured target is a latency measurement —
+         re-bin the target onto it. */
+      network_rebin_node_on_measurement(network, &response->targets[index],
+                                        latency_ms);
     }
   }
 }
@@ -6267,8 +6339,17 @@ static void network_handle_store_block(network_t* network, message_t* msg) {
           cbor_item_t* cbor = wire_store_block_encode(forward);
           peer_connection_t* next_peer = connection_manager_lookup(
               &network->conn_mgr, &next_hops[hop]->id);
+          /* Phase 3 §3.3: capture the previously-ignored send result — a
+             failed (or unconnected) replicate forward records as a peer
+             failure so the store_block consecutive_fails gate becomes real.
+             Control flow is unchanged: the send outcome was never consulted
+             before and still is not. */
+          int send_result = -1;
           if (next_peer != NULL) {
-            conn_state_send(network, next_peer, cbor);
+            send_result = conn_state_send(network, next_peer, cbor);
+          }
+          if (send_result != 0) {
+            net_node_record_fail(next_hops[hop]);
           }
           cbor_decref(&cbor);
         if (network->log != NULL) {
@@ -6394,8 +6475,17 @@ static void network_handle_store_block(network_t* network, message_t* msg) {
         cbor_item_t* cbor = wire_store_block_encode(forward);
         peer_connection_t* next_peer = connection_manager_lookup(
             &network->conn_mgr, &next_hops[hop]->id);
+        /* Phase 3 §3.3: capture the previously-ignored send result — a
+           failed (or unconnected) exhale forward records as a peer failure
+           so the store_block consecutive_fails gate becomes real. Control
+           flow is unchanged: the send outcome was never consulted before
+           and still is not. */
+        int send_result = -1;
         if (next_peer != NULL) {
-          conn_state_send(network, next_peer, cbor);
+          send_result = conn_state_send(network, next_peer, cbor);
+        }
+        if (send_result != 0) {
+          net_node_record_fail(next_hops[hop]);
         }
         cbor_decref(&cbor);
       if (network->log != NULL) {
@@ -8195,6 +8285,17 @@ void network_dispatch(void* state, message_t* msg) {
           eabf_table_remove(&network->eabf_table, &peer->remote_node_id);
           rate_limit_table_remove(&network->rate_limits, &peer->remote_node_id);
           connection_manager_remove(&network->conn_mgr, &peer->remote_node_id);
+          /* Phase 3 §3.3: remove (not demote) the peer from the rings on
+             disconnect — re-discovery re-inserts it with fresh measurements;
+             a demote path can be added if fleet churn shows rediscovery
+             storms. ring_set_erase only unlinks the pointer; the node object
+             is destroyed here. */
+          net_node_t* leaving_node =
+              ring_set_find_by_id(network->rings, &peer->remote_node_id);
+          if (ring_set_erase(network->rings, &peer->remote_node_id) &&
+              leaving_node != NULL) {
+            net_node_destroy(leaving_node);
+          }
         } else {
           // Unauthenticated — remove from pending list
           pending_quic_t* pending = pending_quic_remove(network, quic_conn->connection);

@@ -90,6 +90,11 @@ typedef struct churn_metrics_stats_t {
   /* ONE per node that RELAYED the cancel ONCE for a (origin, message_id)
      (cancel-marker claim; repeat cancels for the same query never re-relay). */
   uint64_t find_cancels_relayed;
+  /* Phase 3 §3.3: ONE per successful re-bin where the measurement actually
+     moved the node into a different ring (ring_set_rebin via the three
+     measurement hooks — ping RTT, closest-nodes samples, measure-nodes
+     samples). Same-ring re-bins do NOT count: the placement never changed. */
+  uint64_t ring_rebins;
   /* background */
   uint64_t seeks_sent;
   uint64_t seek_offers_rx;
