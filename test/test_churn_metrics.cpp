@@ -101,9 +101,76 @@ TEST_F(ChurnMetrics, ChurnLookupRingOverwritesOldest) {
   EXPECT_EQ(newest.reason, CHURN_LOOKUP_NOT_FOUND);
 }
 
-TEST_F(ChurnMetrics, ChurnDupLruCountsRepeatArrivalsAndBumpsRecord) {
+/* Phase 2 §2.2: claim/enforcement semantics. The first claimant processes
+   the query (true); repeats are dropped (false) — but duplicate_query_arrivals
+   and the matching OPEN record's dup_arrivals bump identically on both
+   outcomes, so the churn report stays a faithful observation record. */
+TEST_F(ChurnMetrics, ChurnDupClaimTrueFalseAndBumpsRecord) {
   node_id_t origin;
   fill_node_id(&origin, "cafe0000000000000000000000000002");
+  uint64_t message_id = 42;
+  EXPECT_TRUE(topology_metrics_churn_query_claim(metrics_, &origin, message_id,
+                                                 1000));
+  EXPECT_EQ(metrics_->churn.stats.duplicate_query_arrivals, 0u);
+  topology_metrics_churn_lookup_open(metrics_, message_id, &origin,
+                                     block_hash, 1000);
+  EXPECT_FALSE(topology_metrics_churn_query_claim(metrics_, &origin,
+                                                  message_id, 1001));
+  EXPECT_EQ(metrics_->churn.stats.duplicate_query_arrivals, 1u);
+  size_t record_slot = (metrics_->churn.ring_count - 1) % CHURN_LOOKUP_RING_CAPACITY;
+  EXPECT_EQ(metrics_->churn.ring[record_slot].dup_arrivals, 1u);
+  EXPECT_FALSE(topology_metrics_churn_query_claim(metrics_, &origin,
+                                                  message_id, 1002));
+  EXPECT_EQ(metrics_->churn.stats.duplicate_query_arrivals, 2u);
+  EXPECT_EQ(metrics_->churn.ring[record_slot].dup_arrivals, 2u);
+  /* Different message id is NOT a duplicate — it claims true. */
+  EXPECT_TRUE(topology_metrics_churn_query_claim(metrics_, &origin,
+                                                 message_id + 1, 1003));
+  EXPECT_EQ(metrics_->churn.stats.duplicate_query_arrivals, 2u);
+  /* A different origin with the same message id is NOT a duplicate either. */
+  node_id_t other_origin;
+  fill_node_id(&other_origin, "cafe0000000000000000000000000003");
+  EXPECT_TRUE(topology_metrics_churn_query_claim(metrics_, &other_origin,
+                                                 message_id, 1004));
+  EXPECT_EQ(metrics_->churn.stats.duplicate_query_arrivals, 2u);
+}
+
+TEST_F(ChurnMetrics, ChurnDupClaimRefreshesLastSeenAndRecord) {
+  node_id_t origin;
+  fill_node_id(&origin, "cafe0000000000000000000000000004");
+  /* Fill the LRU with distinct (origin, ids 1..CAPACITY): id at fill
+     position lookup_index has last_seen 1000+lookup_index. */
+  for (uint64_t lookup_index = 0; lookup_index < CHURN_DUP_LRU_CAPACITY;
+       lookup_index++) {
+    EXPECT_TRUE(topology_metrics_churn_query_claim(
+        metrics_, &origin, lookup_index + 1, 1000 + lookup_index));
+  }
+  /* A repeat arrival refreshes last_seen instead of inserting. */
+  EXPECT_FALSE(topology_metrics_churn_query_claim(metrics_, &origin, 1, 2000));
+  EXPECT_EQ(metrics_->churn.stats.dup_lru_count, CHURN_DUP_LRU_CAPACITY);
+  /* The next fresh arrival evicts the true oldest victim (last_seen 1001,
+     id 2), NOT the just-refreshed id 1 (last_seen 2000). */
+  EXPECT_TRUE(
+      topology_metrics_churn_query_claim(metrics_, &origin, 900000, 3000));
+  bool id_1_live = false;
+  bool id_2_live = false;
+  for (size_t entry_index = 0; entry_index < CHURN_DUP_LRU_CAPACITY;
+       entry_index++) {
+    if (metrics_->churn.dup_lru[entry_index].message_id == 1) id_1_live = true;
+    if (metrics_->churn.dup_lru[entry_index].message_id == 2) id_2_live = true;
+  }
+  EXPECT_TRUE(id_1_live);
+  EXPECT_FALSE(id_2_live);
+  /* The refreshed key is still a repeat claim while resident. */
+  EXPECT_FALSE(topology_metrics_churn_query_claim(metrics_, &origin, 1, 2001));
+  EXPECT_EQ(metrics_->churn.stats.duplicate_query_arrivals, 2u);
+}
+
+/* The observation hook stays intact: it ignores the claim verdict, so the
+   counter bumps for first arrivals too (same as before enforcement). */
+TEST_F(ChurnMetrics, ChurnQueryRxCountsFirstAndRepeatArrivals) {
+  node_id_t origin;
+  fill_node_id(&origin, "cafe0000000000000000000000000005");
   uint64_t message_id = 42;
   topology_metrics_churn_query_rx(metrics_, &origin, message_id, 1000);
   EXPECT_EQ(metrics_->churn.stats.duplicate_query_arrivals, 0u);
@@ -129,16 +196,24 @@ TEST_F(ChurnMetrics, ChurnDupLruEvictsOldestOnCapacity) {
   /* Fill the LRU with distinct (origin_a, lookup_index). */
   for (uint64_t lookup_index = 0; lookup_index < CHURN_DUP_LRU_CAPACITY;
        lookup_index++) {
-    topology_metrics_churn_query_rx(metrics_, &origin_a, lookup_index,
-                                    1000 + lookup_index);
+    EXPECT_TRUE(topology_metrics_churn_query_claim(
+        metrics_, &origin_a, lookup_index, 1000 + lookup_index));
   }
   EXPECT_EQ(metrics_->churn.stats.dup_lru_count, CHURN_DUP_LRU_CAPACITY);
   /* Lookup 0 has the oldest last_seen (1000) — a fresh arrival displaces it. */
-  topology_metrics_churn_query_rx(metrics_, &origin_b, 900000, 2000);
+  EXPECT_TRUE(topology_metrics_churn_query_claim(metrics_, &origin_b, 900000,
+                                                 2000));
   EXPECT_EQ(metrics_->churn.stats.dup_lru_count, CHURN_DUP_LRU_CAPACITY);
-  /* Re-arrival of the evicted key is treated as first-seen (no dup). */
-  topology_metrics_churn_query_rx(metrics_, &origin_a, 0, 2001);
+  /* Re-claim of an LRU-evicted key looks first-seen again (true), matching
+     today's re-arrival behavior once the window has expired. It also claims
+     by evicting the current oldest resident (key 1 at 1001) as usual. */
+  EXPECT_TRUE(topology_metrics_churn_query_claim(metrics_, &origin_a, 0, 2001));
   EXPECT_EQ(metrics_->churn.stats.duplicate_query_arrivals, 0u);
+  /* A still-resident key keeps claiming false (repeat). Key 0 was inserted
+     at 2001, and origin_b's 900000 sits at 2000 — both survive. */
+  EXPECT_FALSE(topology_metrics_churn_query_claim(metrics_, &origin_b, 900000,
+                                                  2002));
+  EXPECT_EQ(metrics_->churn.stats.duplicate_query_arrivals, 1u);
 }
 
 TEST_F(ChurnMetrics, ChurnTxRxClassification) {

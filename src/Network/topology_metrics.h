@@ -195,6 +195,14 @@ void topology_metrics_churn_rx(topology_metrics_t* metrics,
 void topology_metrics_churn_query_rx(topology_metrics_t* metrics,
                                      const node_id_t* origin_id,
                                      uint64_t message_id, uint64_t now_ms);
+/* Claim a (origin_id, message_id) query for processing (Phase 2 §2.2
+   enforcement). Returns true for the FIRST claimant (process the query);
+   false for repeats (already claimed in this window — drop). Repeats still
+   bump duplicate_query_arrivals and the matching OPEN record's
+   dup_arrivals. */
+bool topology_metrics_churn_query_claim(topology_metrics_t* metrics,
+                                        const node_id_t* origin_id,
+                                        uint64_t message_id, uint64_t now_ms);
 /* Bump hops_forwarded on the open record matching (origin_id, message_id). */
 void topology_metrics_churn_record_hop(topology_metrics_t* metrics,
                                        const node_id_t* origin_id,

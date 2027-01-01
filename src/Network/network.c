@@ -5091,17 +5091,26 @@ static void network_handle_find_block(network_t* network, message_t* msg) {
                        0, &network->hebbian);
   }
 
-  /* Phase 0 churn: duplicate (origin, message_id) arrivals — observation
-     only, never consulted by routing. Self-originated finds (respiration
-     inhale) are skipped so the LRU only tracks remote arrivals. The LRU is
-     fed by every remote arrival; the per-record dup_arrivals bump only
-     matches records opened on THIS node (later Phase 0 slices open
-     remote-origin records, at which point relayed-back finds land here). */
+  /* Phase 2 §2.2: claim the (origin, message_id) query. The dup LRU is now
+     enforcement, not just observation: the FIRST remote arrival is processed
+     (served/forwarded), repeats are dropped here — before the cache-serve
+     check and before network_find_forward — so convergent duplicates cannot
+     re-serve or re-forward. Counters (duplicate_query_arrivals, the matching
+     OPEN record's dup_arrivals) still bump on every arrival, first or repeat.
+     Self-originated finds (respiration inhale) skip the claim entirely so
+     the LRU only tracks remote arrivals. A dup arriving while a first
+     arrival's async cache serve is still pending is also dropped — the
+     pending belongs to the first arrival and carries its wire context, so
+     the pending serve resumes and responds/forwards on its behalf. Verify-only
+     (shed verify) finds are remote arrivals too and dedup like every other
+     find; for the carrier that already served a given (origin,id), the
+     claim only drops that same key's REPEATS. */
   if (network->topology_metrics != NULL &&
       !node_id_equals(&find->original_source, &network->authority->local_id)) {
-    topology_metrics_churn_query_rx(network->topology_metrics,
-                                    &find->original_source, find->message_id,
-                                    (uint64_t)time(NULL) * 1000);
+    bool first_arrival = topology_metrics_churn_query_claim(
+        network->topology_metrics, &find->original_source, find->message_id,
+        (uint64_t)time(NULL) * 1000);
+    if (!first_arrival) return;
   }
 
   // Check local block cache first - if we have the block, answer found

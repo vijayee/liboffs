@@ -227,10 +227,14 @@ static churn_dup_entry_t* churn_dup_find(churn_metrics_t* churn,
   return NULL;
 }
 
-void topology_metrics_churn_query_rx(topology_metrics_t* metrics,
-                                     const node_id_t* origin_id,
-                                     uint64_t message_id, uint64_t now_ms) {
-  if (metrics == NULL || origin_id == NULL) return;
+/* Claim a (origin_id, message_id) query (Phase 2 §2.2): a repeat arrival is
+   counted (duplicate_query_arrivals + matching OPEN record dup_arrivals) and
+   reported as false; a first-seen arrival is entered into the dup LRU and
+   reported as true. */
+bool topology_metrics_churn_query_claim(topology_metrics_t* metrics,
+                                        const node_id_t* origin_id,
+                                        uint64_t message_id, uint64_t now_ms) {
+  if (metrics == NULL || origin_id == NULL) return false;
   churn_metrics_t* churn = &metrics->churn;
   churn_dup_entry_t* entry = churn_dup_find(churn, origin_id, message_id);
   if (entry != NULL) {
@@ -239,7 +243,7 @@ void topology_metrics_churn_query_rx(topology_metrics_t* metrics,
     churn_lookup_record_t* record =
         churn_find_open_record(churn, origin_id, message_id);
     if (record != NULL) record->dup_arrivals++;
-    return;
+    return false;
   }
   if (churn->stats.dup_lru_count < CHURN_DUP_LRU_CAPACITY) {
     entry = &churn->dup_lru[churn->stats.dup_lru_count++];
@@ -261,6 +265,17 @@ void topology_metrics_churn_query_rx(topology_metrics_t* metrics,
     entry->message_id = message_id;
     entry->last_seen_ms = now_ms;
   }
+  return true;
+}
+
+/* Observation-only wrapper over the claim: counters and the OPEN record's
+   dup_arrivals are bumped on every arrival (first or repeat) exactly as
+   before enforcement, so the churn report stays a faithful record. */
+void topology_metrics_churn_query_rx(topology_metrics_t* metrics,
+                                     const node_id_t* origin_id,
+                                     uint64_t message_id, uint64_t now_ms) {
+  (void)topology_metrics_churn_query_claim(metrics, origin_id, message_id,
+                                           now_ms);
 }
 
 void topology_metrics_churn_record_hop(topology_metrics_t* metrics,
