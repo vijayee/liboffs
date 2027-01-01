@@ -36,6 +36,7 @@ typedef struct network_t network_t;
 
 #define CHURN_LOOKUP_RING_CAPACITY 64
 #define CHURN_DUP_LRU_CAPACITY 256
+#define CHURN_RESPONSE_LRU_CAPACITY 64
 
 typedef enum churn_lookup_reason_e {
   CHURN_LOOKUP_OPEN = 0,      /* in-flight */
@@ -80,6 +81,9 @@ typedef struct churn_metrics_stats_t {
   uint64_t ring_admissions_unmeasured;
   uint64_t ring_insert_dropped_full;
   uint64_t closest_cache_short_circuit;
+  /* Phase 2 §2.3: ONE per duplicate found-response relay dropped (an
+     intermediate that already relayed this (origin, message_id) once). */
+  uint64_t found_dup_relays_dropped;
   /* background */
   uint64_t seeks_sent;
   uint64_t seek_offers_rx;
@@ -96,6 +100,14 @@ typedef struct churn_dup_entry_t {
   uint64_t message_id;
   uint64_t last_seen_ms;
 } churn_dup_entry_t;
+
+/* Found-response relay LRU entry (Phase 2 §2.3): first found response per
+   (origin, message_id) relays; within-window repeats are dropped. No
+   recency is tracked — capacity-evict only. */
+typedef struct churn_response_entry_t {
+  node_id_t origin_id;
+  uint64_t message_id;
+} churn_response_entry_t;
 
 typedef struct churn_lookup_record_t {
   node_id_t origin_id;
@@ -137,6 +149,14 @@ typedef struct churn_metrics_t {
      stats.duplicate_query_arrivals++ only. NEVER consulted by routing.
      Occupancy is stats.dup_lru_count. */
   churn_dup_entry_t dup_lru[CHURN_DUP_LRU_CAPACITY];
+  /* Found-response relay LRU: first claimed (origin_id, message_id) found
+     response relays upstream; repeat claims within the window drop the
+     relay (found_dup_relays_dropped++). Capacity-evict: entries append
+     while there is room and otherwise overwrite slot 0 — no recency, so an
+     evicted key that re-arrives claims first-seen again. Occupancy is
+     stats-independent (rendered nowhere). */
+  churn_response_entry_t response_lru[CHURN_RESPONSE_LRU_CAPACITY];
+  size_t response_lru_count;
   /* Recent lookups ring: records written at index ring_count % capacity;
      overwrite is silent (oldest record). ring_count is monotonic. */
   churn_lookup_record_t ring[CHURN_LOOKUP_RING_CAPACITY];
@@ -203,6 +223,16 @@ void topology_metrics_churn_query_rx(topology_metrics_t* metrics,
 bool topology_metrics_churn_query_claim(topology_metrics_t* metrics,
                                         const node_id_t* origin_id,
                                         uint64_t message_id, uint64_t now_ms);
+/* Claim a found RESPONSE for relaying (Phase 2 §2.3): true = first (relay it);
+   false = duplicate of an already-relayed found for this (origin, message_id)
+   (drop the relay; the block still may be cached by the caller). Repeats
+   bump stats.found_dup_relays_dropped. The LRU is capacity-evict (see the
+   churn_metrics_t comment): a first-seen key appends while there is room and
+   otherwise overwrites slot 0. Callers NULL-guard the metrics like the
+   churn_query_claim site (no metrics must not suppress relays). */
+bool topology_metrics_churn_response_claim(topology_metrics_t* metrics,
+                                           const node_id_t* origin_id,
+                                           uint64_t message_id);
 /* Bump hops_forwarded on the open record matching (origin_id, message_id). */
 void topology_metrics_churn_record_hop(topology_metrics_t* metrics,
                                        const node_id_t* origin_id,

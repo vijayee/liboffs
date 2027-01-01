@@ -278,6 +278,47 @@ void topology_metrics_churn_query_rx(topology_metrics_t* metrics,
                                            now_ms);
 }
 
+/* Phase 2 §2.3: found-response relay LRU. Dedups (origin_id, message_id);
+   capacity-evict without recency (a first-seen key overwrites slot 0 when
+   full — an evicted key that re-arrives claims first-seen again). */
+static bool churn_response_find(const churn_metrics_t* churn,
+                                const node_id_t* origin_id,
+                                uint64_t message_id) {
+  for (size_t entry_index = 0; entry_index < churn->response_lru_count;
+       entry_index++) {
+    if (churn->response_lru[entry_index].message_id == message_id &&
+        node_id_equals(&churn->response_lru[entry_index].origin_id, origin_id)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* Claim a found response for relaying: the first claimant relays (true);
+   a repeat while the key is resident is a dropped duplicate (false +
+   found_dup_relays_dropped). Callers NULL-guard the metrics (the query
+   claim site pattern) so no-metrics operation never suppresses relays. */
+bool topology_metrics_churn_response_claim(topology_metrics_t* metrics,
+                                           const node_id_t* origin_id,
+                                           uint64_t message_id) {
+  if (metrics == NULL || origin_id == NULL) return false;
+  churn_metrics_t* churn = &metrics->churn;
+  if (churn_response_find(churn, origin_id, message_id)) {
+    churn->stats.found_dup_relays_dropped++;
+    return false;
+  }
+  churn_response_entry_t* entry;
+  if (churn->response_lru_count < CHURN_RESPONSE_LRU_CAPACITY) {
+    entry = &churn->response_lru[churn->response_lru_count++];
+  } else {
+    /* Capacity-evict: no recency window is tracked, so slot 0 goes. */
+    entry = &churn->response_lru[0];
+  }
+  entry->origin_id = *origin_id;
+  entry->message_id = message_id;
+  return true;
+}
+
 void topology_metrics_churn_record_hop(topology_metrics_t* metrics,
                                        const node_id_t* origin_id,
                                        uint64_t message_id) {

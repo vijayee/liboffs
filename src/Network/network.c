@@ -5460,6 +5460,34 @@ static void network_handle_find_block_response(network_t* network, message_t* ms
   }
 
   if (response->found) {
+    /* Phase 2 §2.3 duplicate-payload suppression: origin-ness is decided
+       FIRST (hoisted self_index, pure read of the response path) so an
+       already-satisfied origin drops duplicate found payloads before any
+       hebbian/EABF/cache/relay work. The is_origin semantic matches the
+       not-found branch below: self is path[0], or self is not in the path
+       (a pathless direct-neighbor found), or the path is empty. */
+    int self_index = -1;
+    for (int index = 0; index < (int)response->path_len; index++) {
+      if (node_id_equals(&response->path[index], &network->authority->local_id)) {
+        self_index = index;
+        break;
+      }
+    }
+    if (self_index <= 0) {
+      buffer_t* dup_hash_buf =
+          buffer_create_from_pointer_copy(response->block_hash, 32);
+      if (dup_hash_buf != NULL) {
+        bool already_satisfied =
+            wanted_list_get(network->wanted_list, dup_hash_buf) == NULL;
+        buffer_destroy(dup_hash_buf);
+        /* A satisfied origin's requesters already got found=1 (the wanted
+           entry was removed on the first found / the search terminated) —
+           a duplicate found payload adds no user-visible work. No churn
+           claim bump: the response counter tracks relay drops only. */
+        if (already_satisfied) return;
+      }
+    }
+
     // Block found — apply Hebbian learning rules along the response path
     uint64_t latency_ms = 0;
     if (response->latency_ms > 0) {
@@ -5502,34 +5530,49 @@ static void network_handle_find_block_response(network_t* network, message_t* ms
     }
 
     // Relay found response upstream if we are an intermediate hop.
-    // Find self in the path; if we're not the first node, relay to predecessor.
+    // Find self in the hoisted path scan; if we're not the first node,
+    // relay to predecessor.
     {
-      int self_index = -1;
-      for (int index = 0; index < (int)response->path_len; index++) {
-        if (node_id_equals(&response->path[index], &network->authority->local_id)) {
-          self_index = index;
-          break;
-        }
-      }
       if (self_index > 0) {
         const node_id_t* predecessor = &response->path[self_index - 1];
         peer_connection_t* relay_peer = connection_manager_lookup(&network->conn_mgr, predecessor);
         if (relay_peer != NULL) {
-          cbor_item_t* cbor = wire_find_block_response_encode(response);
-          conn_state_send(network, relay_peer, cbor);
-          cbor_decref(&cbor);
-          /* Phase 0 churn: the relayed response carries the block bytes —
-             count the delivered reply (observation only). */
-          if (network->topology_metrics != NULL &&
-              response->block_data != NULL) {
-            network->topology_metrics->churn.stats.block_reply_events++;
-            network->topology_metrics->churn.stats.block_reply_bytes +=
-                response->block_data_len;
+          /* Phase 2 §2.3 duplicate-relay suppression: relay only the FIRST
+             found response per (origin, message_id). path[0] is the origin
+             for every relayed found — a found's path is the find's path (the
+             origin inserts itself at dispatch, each hop appends itself) with
+             the holder appended at the tail, and a pathless direct-neighbor
+             found never reaches a relay (the holder replies straight to the
+             requester). Claim only once the relay path exists, so a found
+             whose predecessor is down is not burned. Only the upstream relay
+             is skipped; the cache put, EABF and churn work below still run —
+             the payload was already delivered up this node's path, so
+             duplicates add no user-visible work. No-metrics operation never
+             suppresses relays (call-site guard, same pattern as the §2.2
+             query claim). */
+          bool first_relay = true;
+          if (network->topology_metrics != NULL) {
+            first_relay = topology_metrics_churn_response_claim(
+                network->topology_metrics, &response->path[0],
+                response->message_id);
           }
-          if (network->log != NULL) {
-            message_log_record(network->log, WIRE_FIND_BLOCK_RESPONSE, MSG_DIRECTION_FORWARDED,
-                               predecessor, response->message_id, response->block_hash,
-                               2, &network->hebbian);
+          if (first_relay) {
+            cbor_item_t* cbor = wire_find_block_response_encode(response);
+            conn_state_send(network, relay_peer, cbor);
+            cbor_decref(&cbor);
+            /* Phase 0 churn: the relayed response carries the block bytes —
+               count the delivered reply (observation only). */
+            if (network->topology_metrics != NULL &&
+                response->block_data != NULL) {
+              network->topology_metrics->churn.stats.block_reply_events++;
+              network->topology_metrics->churn.stats.block_reply_bytes +=
+                  response->block_data_len;
+            }
+            if (network->log != NULL) {
+              message_log_record(network->log, WIRE_FIND_BLOCK_RESPONSE, MSG_DIRECTION_FORWARDED,
+                                 predecessor, response->message_id, response->block_hash,
+                                 2, &network->hebbian);
+            }
           }
         }
       }

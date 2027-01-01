@@ -166,6 +166,30 @@ TEST_F(ChurnMetrics, ChurnDupClaimRefreshesLastSeenAndRecord) {
   EXPECT_EQ(metrics_->churn.stats.duplicate_query_arrivals, 2u);
 }
 
+/* Phase 2 §2.3: found-response relay claim. The first claimant relays (true);
+   repeats of the same (origin, message_id) are dropped duplicates (false) and
+   each repeat bumps found_dup_relays_dropped. The LRU is capacity-evict
+   without recency: a first-seen key overwrites slot 0 when full. */
+TEST_F(ChurnMetrics, ChurnResponseClaimFirstRelayOnly) {
+  node_id_t origin;
+  fill_node_id(&origin, "cafe0000000000000000000000000006");
+  EXPECT_TRUE(topology_metrics_churn_response_claim(metrics_, &origin, 42));
+  EXPECT_EQ(metrics_->churn.stats.found_dup_relays_dropped, 0u);
+  EXPECT_FALSE(topology_metrics_churn_response_claim(metrics_, &origin, 42));
+  EXPECT_FALSE(topology_metrics_churn_response_claim(metrics_, &origin, 42));
+  EXPECT_EQ(metrics_->churn.stats.found_dup_relays_dropped, 2u);
+  EXPECT_EQ(metrics_->churn.response_lru_count, 1u);
+
+  /* A different message id is a different lookup — it claims true. */
+  EXPECT_TRUE(topology_metrics_churn_response_claim(metrics_, &origin, 43));
+  /* A different origin with the same message id is NOT a duplicate. */
+  node_id_t other_origin;
+  fill_node_id(&other_origin, "cafe0000000000000000000000000007");
+  EXPECT_TRUE(topology_metrics_churn_response_claim(metrics_, &other_origin, 42));
+  EXPECT_EQ(metrics_->churn.stats.found_dup_relays_dropped, 2u);
+  EXPECT_EQ(metrics_->churn.response_lru_count, 3u);
+}
+
 /* The observation hook stays intact: it ignores the claim verdict, so the
    counter bumps for first arrivals too (same as before enforcement). */
 TEST_F(ChurnMetrics, ChurnQueryRxCountsFirstAndRepeatArrivals) {

@@ -300,6 +300,8 @@ cJSON* health_data_to_json_ex(const health_data_t* data,
                             (double)churn->ring_insert_dropped_full);
     cJSON_AddNumberToObject(churn_json, "closest_cache_short_circuit",
                             (double)churn->closest_cache_short_circuit);
+    cJSON_AddNumberToObject(churn_json, "found_dup_relays_dropped",
+                            (double)churn->found_dup_relays_dropped);
     cJSON_AddNumberToObject(churn_json, "seeks_sent", (double)churn->seeks_sent);
     cJSON_AddNumberToObject(churn_json, "seek_offers_rx",
                             (double)churn->seek_offers_rx);
