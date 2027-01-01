@@ -897,15 +897,20 @@ TEST(RingSetGetRandomNodes, EmptySetReturnsZero) {
 TEST(RingSetGetRandomNodes, ReturnsOnePerNonEmptyRing) {
   ring_set_t* set = ring_set_create(RING_K, RING_M, RING_ALPHA);
   ASSERT_NE(set, nullptr);
-  // Insert 5 nodes into different latency rings
+  // Insert 5 nodes into different latency rings. hash[0] starts at 1: a
+  // zero hash is the null-id poison rejected by ring_set_insert, which
+  // would both drop the node from the set AND leak it (the ring never
+  // takes ownership of a rejected node).
   node_id_t node_ids[5];
   for (int i = 0; i < 5; i++) {
     memset(&node_ids[i], 0, sizeof(node_id_t));
-    node_ids[i].hash[0] = (uint8_t)i;
+    node_ids[i].hash[0] = (uint8_t)(i + 1);
     snprintf(node_ids[i].str, sizeof(node_ids[i].str), "node_%d", i);
     net_node_t* node = net_node_create(&node_ids[i], 0, 0);
     if (node != NULL) {
-      ring_set_insert(set, node, (uint32_t)(1000 + i * 2000));
+      if (ring_set_insert(set, node, (uint32_t)(1000 + i * 2000)) != 0) {
+        net_node_destroy(node);  // rejected: the ring does not own it
+      }
     }
   }
   net_node_t nodes[RING_MAX_RINGS];
@@ -1917,6 +1922,100 @@ TEST_F(StoreBlockTest, RecordFailThriceExcludesPeerFromStoreForward) {
   EXPECT_EQ(heal_hop_count, 1u);
 
   net_node_destroy(node_a);
+}
+
+// Phase 3 §9 test 7: the whole unknown/stale-peer lifecycle through the
+// public helpers — an unmeasured admission is never classified as innermost
+// (§3.1 outermost instead), a fresh measurement re-bins it inward (§3.3),
+// three recorded failures trip the store-block candidate gate (§3.4), and
+// erasure (the disconnect path) frees the id for a clean re-insertion.
+TEST_F(StoreBlockTest, UnknownStalePeerLifecycle) {
+  const int outermost = (int)rings->ring_count - 1;
+
+  node_id_t id = {};
+  memset(id.hash, 0x3C, NODE_ID_HASH_SIZE);
+  net_node_t* node = net_node_create(&id, 0x0A000001, 8080);
+  ASSERT_NE(node, nullptr);
+  node->weight = 0.5f;
+  node->capacity = 0.3f;
+  node->availability = 0.9f;
+  net_node_record_success(node);
+
+  // 1) Unmeasured admission: the insert succeeds, but the peer is NOT
+  //    classified into the innermost ring — it lands OUTERMOST.
+  ASSERT_EQ(ring_set_insert(rings, node, 0), 0);
+  ASSERT_EQ(ring_set_find_by_id(rings, &id), node);
+  EXPECT_TRUE(ringset_ring_holds(rings, outermost, &id));
+  EXPECT_FALSE(ringset_ring_holds(rings, 0, &id));
+
+  // 2) Until measured it is still a forwardable store-block candidate.
+  store_block_state_t state = {};
+  memset(state.block_hash, 0xAA, 32);
+  state.max_hops = 6;
+  net_node_t* hops[STORE_BLOCK_FORWARD_FANOUT];
+  size_t hop_count = 0;
+  ASSERT_EQ(store_block_execute(&eabf_table, NULL, rings, &local_id, 0.9f,
+                                NODE_PHASE_NEUTRAL, &state, hops, &hop_count,
+                                NULL, 0),
+            STORE_BLOCK_FORWARDING);
+  ASSERT_EQ(hop_count, 1u);
+  ASSERT_EQ(hops[0], node);
+
+  // 3) A fresh measurement (1 ms = 1000 us, below the RING_BETA_MS radius)
+  //    re-bins the peer into ring 0 and out of the outermost.
+  EXPECT_EQ(ring_set_rebin(rings, &id, 1.0f), 0);
+  EXPECT_EQ(node->latency_ms, 1.0f);
+  EXPECT_TRUE(ringset_ring_holds(rings, 0, &id));
+  EXPECT_FALSE(ringset_ring_holds(rings, outermost, &id));
+
+  // 4) Three consecutive recorded failures trip the gate: the peer (still
+  //    well-scoring on weight/capacity) is skipped as a next hop.
+  net_node_record_fail(node);
+  net_node_record_fail(node);
+  net_node_record_fail(node);
+  ASSERT_GE(node->consecutive_fails, 3u);
+  store_block_state_t retry_state = {};
+  memset(retry_state.block_hash, 0xAA, 32);
+  retry_state.max_hops = 6;
+  net_node_t* retry_hops[STORE_BLOCK_FORWARD_FANOUT];
+  size_t retry_hop_count = 0;
+  EXPECT_NE(store_block_execute(&eabf_table, NULL, rings, &local_id, 0.9f,
+                                NODE_PHASE_NEUTRAL, &retry_state, retry_hops,
+                                &retry_hop_count, NULL, 0),
+            STORE_BLOCK_FORWARDING);
+  EXPECT_EQ(retry_hop_count, 0u);
+
+  // 5) Erasure (the disconnect path): absent from the set. erase does not
+  //    destroy, so the teardown destroys the node, and the re-discovered
+  //    peer re-inserts cleanly — new counters, outermost again.
+  EXPECT_TRUE(ring_set_erase(rings, &id));
+  EXPECT_EQ(ring_set_find_by_id(rings, &id), nullptr);
+  net_node_destroy(node);
+
+  net_node_t* replacement = net_node_create(&id, 0x0A000002, 8081);
+  ASSERT_NE(replacement, nullptr);
+  replacement->weight = 0.5f;
+  replacement->capacity = 0.3f;
+  replacement->availability = 0.9f;
+  net_node_record_success(replacement);
+  ASSERT_EQ(ring_set_insert(rings, replacement, 0), 0);
+  EXPECT_EQ(ring_set_find_by_id(rings, &id), replacement);
+  EXPECT_TRUE(ringset_ring_holds(rings, outermost, &id));
+  EXPECT_EQ(replacement->consecutive_fails, 0u);
+
+  store_block_state_t heal_state = {};
+  memset(heal_state.block_hash, 0xAA, 32);
+  heal_state.max_hops = 6;
+  net_node_t* heal_hops[STORE_BLOCK_FORWARD_FANOUT];
+  size_t heal_hop_count = 0;
+  EXPECT_EQ(store_block_execute(&eabf_table, NULL, rings, &local_id, 0.9f,
+                                NODE_PHASE_NEUTRAL, &heal_state, heal_hops,
+                                &heal_hop_count, NULL, 0),
+            STORE_BLOCK_FORWARDING);
+  EXPECT_EQ(heal_hop_count, 1u);
+  EXPECT_EQ(heal_hops[0], replacement);
+
+  net_node_destroy(replacement);
 }
 
 // === RankBlock wire tests ===
