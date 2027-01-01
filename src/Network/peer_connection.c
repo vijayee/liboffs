@@ -95,6 +95,12 @@ void peer_connection_destroy(peer_connection_t* peer) {
   if (peer->eabf != NULL) {
     eabf_destroy(peer->eabf);
   }
+  /* peer_connection_create allocates both want-filter tables (the EABF and
+     the want-EABF); destroying only one leaked the other on every peer
+     removal. */
+  if (peer->eabf_want != NULL) {
+    eabf_destroy(peer->eabf_want);
+  }
 
   timing_wheel_deinit(&peer->eabf_wheel);
   timing_wheel_deinit(&peer->want_wheel);
