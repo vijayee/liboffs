@@ -402,9 +402,13 @@ typedef struct wire_addr_response_t {
 #define WIRE_CLOSEST_NODES_PROGRESS    27
 
 // --- Anti-entropy (ring membership divergence repair) ---
+// OFFS-279: the response was 30, colliding with WIRE_RELAY_SEND (=30,
+// wire.h): the byte was ambiguous wherever relay-transport frames and the
+// inner wire switch coexist. Renumbered to the next free value; all
+// encode/decode/observe sites key on the constant name.
 #define WIRE_ANTI_ENTROPY           28
 #define WIRE_ANTI_ENTROPY_OFFER     29
-#define WIRE_ANTI_ENTROPY_RESPONSE  30
+#define WIRE_ANTI_ENTROPY_RESPONSE  38
 
 // Mirrored in anti_entropy.h; equality is static-asserted in anti_entropy.c
 // (same mirror convention as WIRE_MAX_VISITED_BLOOM / CLOSEST_NODES_MAX_VISITED).
