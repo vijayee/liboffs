@@ -52,6 +52,11 @@ void ring_set_destroy(ring_set_t* set) {
 
 int ring_set_get_ring_index(const ring_set_t* set, uint32_t latency_us) {
   if (set == NULL || set->exponent_base <= 0) return 0;
+  /* Phase 3 §3.1 (audit 3.1): unknown latency is never interpreted as
+     best-possible — unmeasured peers land in the OUTERMOST ring until a
+     measurement re-bins them (ring_set_rebin, Task B). Beware callers
+     feeding 0 for "no cached RTT" — they previously polluted ring 0. */
+  if (latency_us == 0u) return (int)set->ring_count - 1;
   uint32_t beta_us = (uint32_t)RING_BETA_MS * 1000;
   if (latency_us < beta_us) return 0;
   int ring = (int)floor(log((double)latency_us / (double)beta_us) / log((double)set->exponent_base)) + 1;
@@ -89,7 +94,28 @@ int ring_set_insert(ring_set_t* set, net_node_t* node, uint32_t latency_us) {
   if (ring_insert_secondary(ring, node, set->secondary_ring_size) == 0) {
     return 0;
   }
-  // Both full
+  /* Both slots full — the dormant Meridian replacement path goes live
+     (Phase 3 §3.2). promote_secondary moves secondary[0] onto primary
+     (primary is already full; the promote FREES a secondary slot), so the
+     retry order is secondary first, then primary as a last resort. The
+     promoted node stays owned by the ring — it is never destroyed here.
+     The whole path is bounded by eligible_for_replacement: it fires only
+     on a non-frozen ring with primary at capacity and MORE than
+     primary_ring_size non-RENDEZVOUS members, so a RENDEZVOUS node is
+     never evicted and ring diversity never shrinks below the primary
+     size. */
+  if (!ring_set_eligible_for_replacement(set, ring_index)) {
+    return -1;
+  }
+  if (ring_set_promote_secondary(set, ring_index) == NULL) {
+    return -1;
+  }
+  if (ring_insert_secondary(ring, node, set->secondary_ring_size) == 0) {
+    return 0;
+  }
+  if (ring_insert_primary(ring, node, set->primary_ring_size) == 0) {
+    return 0;
+  }
   return -1;
 }
 

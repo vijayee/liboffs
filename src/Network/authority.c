@@ -995,7 +995,11 @@ int authority_load_peers(authority_t* authority, network_t* network) {
                   node = NULL;
                 } else if (network->rings != NULL) {
                   uint32_t latency_us = (uint32_t)(node->latency_ms * 1000.0f);
-                  ring_set_insert(network->rings, node, latency_us);
+                  if (ring_set_insert(network->rings, node, latency_us) != 0) {
+                    /* Phase 3 §3.1 (OFFS-262): a rejected insert leaks the
+                       node — release it (component has no churn counters). */
+                    net_node_destroy(node);
+                  }
                 } else {
                   net_node_destroy(node);
                   node = NULL;
@@ -1186,7 +1190,11 @@ int authority_load_peers(authority_t* authority, network_t* network) {
                   if (cbor_isa_uint(phase_item)) node->phase = (node_phase_e)cbor_get_int(phase_item);
                   if (cbor_is_float(avail_item)) node->availability = (float)cbor_float_get_float4(avail_item);
                   uint32_t latency_us = (uint32_t)(node->latency_ms * 1000.0f);
-                  ring_set_insert(network->rings, node, latency_us);
+                  if (ring_set_insert(network->rings, node, latency_us) != 0) {
+                    /* Phase 3 §3.1 (OFFS-262): a rejected insert leaks the
+                       node — release it (component has no churn counters). */
+                    net_node_destroy(node);
+                  }
                 }
               }
               cbor_decref(&id_item);

@@ -31,6 +31,13 @@ void ring_set_destroy(ring_set_t* set);
 int ring_set_get_ring_index(const ring_set_t* set, uint32_t latency_us);
 ring_t* ring_set_get_ring(ring_set_t* set, uint32_t latency_us);
 
+/* Insert node into the ring matching latency_us (0 = unmeasured -> the
+   OUTERMOST ring, Phase 3 §3.1). Tries the ring's primary, then its
+   secondary; when both are full the Meridian replacement path activates
+   while eligible_for_replacement holds (secondary[0] is promoted into
+   primary and the insert is retried). Returns 0 on success — the ring
+   owns the node afterwards; on a nonzero return the caller owns it and
+   must destroy it. */
 int ring_set_insert(ring_set_t* set, net_node_t* node, uint32_t latency_us);
 net_node_t* ring_set_find_by_id(ring_set_t* set, const node_id_t* id);
 net_node_t* ring_set_find_closest(ring_set_t* set);

@@ -624,6 +624,118 @@ TEST(RingSetTest, PromoteSecondary) {
   ring_set_destroy(set);
 }
 
+// Phase 3 §3.1 (audit 3.1): an unknown latency (0) is worst-case, never
+// best-case — it must bin into the OUTERMOST ring, not ring 0. Measured
+// binning semantics (beta boundaries, log buckets, clamping) stay intact.
+TEST(RingSetTest, GetRingIndexBinsUnknownLatencyOutermost) {
+  ring_set_t* set = ring_set_create(RING_K, RING_M, RING_ALPHA);
+  ASSERT_NE(set, nullptr);
+
+  // Unmeasured (0 us) -> outermost ring, NOT ring 0.
+  EXPECT_EQ(ring_set_get_ring_index(set, 0),
+            (int)set->ring_count - 1);
+
+  // Measured bins unchanged: ring 0 covers [0, 5000) us (beta = 5ms).
+  EXPECT_EQ(ring_set_get_ring_index(set, 1), 0);
+  EXPECT_EQ(ring_set_get_ring_index(set, 4999), 0);
+  // 5000 us -> ring 1; 10000 us -> ring 2 (base-2 buckets above beta).
+  EXPECT_EQ(ring_set_get_ring_index(set, 5000), 1);
+  EXPECT_EQ(ring_set_get_ring_index(set, 10000), 2);
+  // Anything beyond the last bucket clamps to the outermost ring.
+  EXPECT_EQ(ring_set_get_ring_index(set, 0xFFFFFFFFu),
+            (int)set->ring_count - 1);
+
+  ring_set_destroy(set);
+}
+
+// Phase 3 §3.2: the dormant Meridian replacement activates inside
+// ring_set_insert — with primary and secondary both full and the
+// eligibility predicate satisfied, secondary[0] is promoted into primary
+// and the new node takes the freed secondary slot. Every inserted node
+// stays ring-owned (no leak, no promotion-time destroy).
+TEST(RingSetTest, InsertReplacementFallbackOnFullRing) {
+  ring_set_t* set = ring_set_create(1, 2, 2);
+  ASSERT_NE(set, nullptr);
+
+  node_id_t id_n1 = {};
+  memset(id_n1.hash, 0x11, NODE_ID_HASH_SIZE);
+  net_node_t* node_n1 = net_node_create(&id_n1, 0x0A000001, 8080);
+  ASSERT_NE(node_n1, nullptr);
+  ASSERT_EQ(ring_set_insert(set, node_n1, 3000), 0);  // primary: [n1]
+
+  node_id_t id_n2 = {};
+  memset(id_n2.hash, 0x22, NODE_ID_HASH_SIZE);
+  net_node_t* node_n2 = net_node_create(&id_n2, 0x0A000002, 8080);
+  ASSERT_NE(node_n2, nullptr);
+  ASSERT_EQ(ring_set_insert(set, node_n2, 3000), 0);  // secondary: [n2]
+
+  node_id_t id_n3 = {};
+  memset(id_n3.hash, 0x33, NODE_ID_HASH_SIZE);
+  net_node_t* node_n3 = net_node_create(&id_n3, 0x0A000003, 8080);
+  ASSERT_NE(node_n3, nullptr);
+  ASSERT_EQ(ring_set_insert(set, node_n3, 3000), 0);  // secondary: [n2, n3]
+
+  ASSERT_EQ(set->rings[0].primary.length, 1);
+  ASSERT_EQ(set->rings[0].secondary.length, 2);
+
+  // Insert n4 into the saturated ring: primary full + secondary full, and
+  // 3 non-rendezvous members > primary_ring_size(1) — replacement eligible.
+  // Expect: n2 promoted into primary, n4 lands in the freed secondary slot.
+  node_id_t id_n4 = {};
+  memset(id_n4.hash, 0x44, NODE_ID_HASH_SIZE);
+  net_node_t* node_n4 = net_node_create(&id_n4, 0x0A000004, 8080);
+  ASSERT_NE(node_n4, nullptr);
+  EXPECT_EQ(ring_set_insert(set, node_n4, 3000), 0);
+
+  EXPECT_EQ(set->rings[0].primary.length, 2);
+  EXPECT_EQ(set->rings[0].primary.data[0], node_n1);
+  EXPECT_EQ(set->rings[0].primary.data[1], node_n2);  // promoted, still owned
+  EXPECT_EQ(set->rings[0].secondary.length, 2);
+  EXPECT_EQ(set->rings[0].secondary.data[0], node_n3);
+  EXPECT_EQ(set->rings[0].secondary.data[1], node_n4);
+  EXPECT_EQ(ring_set_total_nodes(set), 4u);
+  EXPECT_EQ(ring_set_find_by_id(set, &id_n2), node_n2);
+  EXPECT_EQ(ring_set_find_by_id(set, &id_n4), node_n4);
+
+  ring_set_clear_nodes(set);
+  ring_set_destroy(set);
+}
+
+// Replacement must NOT fire when the eligibility predicate fails: primary
+// full + secondary full but the non-rendezvous count does not exceed the
+// primary size (the only spare member is a RENDEZVOUS node) — the insert
+// fails and the caller keeps ownership of the rejected node.
+TEST(RingSetTest, InsertFailsWhenReplacementNotEligible) {
+  ring_set_t* set = ring_set_create(1, 1, 2);
+  ASSERT_NE(set, nullptr);
+
+  node_id_t id_n1 = {};
+  memset(id_n1.hash, 0x11, NODE_ID_HASH_SIZE);
+  net_node_t* node_n1 = net_node_create(&id_n1, 0x0A000001, 8080);
+  ASSERT_NE(node_n1, nullptr);
+  ASSERT_EQ(ring_set_insert(set, node_n1, 3000), 0);  // primary: [n1]
+
+  node_id_t id_rv = {};
+  memset(id_rv.hash, 0x2A, NODE_ID_HASH_SIZE);
+  net_node_t* node_rv = net_node_create(&id_rv, 0x0A0000AE, 8080);
+  ASSERT_NE(node_rv, nullptr);
+  node_rv->flags = NET_NODE_FLAG_RENDEZVOUS;
+  ASSERT_EQ(ring_set_insert(set, node_rv, 3000), 0);  // secondary: [rv]
+
+  node_id_t id_n4 = {};
+  memset(id_n4.hash, 0x44, NODE_ID_HASH_SIZE);
+  net_node_t* node_n4 = net_node_create(&id_n4, 0x0A000004, 8080);
+  ASSERT_NE(node_n4, nullptr);
+  EXPECT_EQ(ring_set_insert(set, node_n4, 3000), -1);
+  // Membership unchanged; caller owns (and must destroy) the rejected node.
+  EXPECT_EQ(set->rings[0].primary.length, 1);
+  EXPECT_EQ(set->rings[0].secondary.length, 1);
+  net_node_destroy(node_n4);
+
+  ring_set_clear_nodes(set);
+  ring_set_destroy(set);
+}
+
 // === RingSetGetRandomNodes tests ===
 
 TEST(RingSetGetRandomNodes, EmptySetReturnsZero) {

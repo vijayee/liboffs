@@ -2690,35 +2690,56 @@ static void network_handle_salutation(network_t* network, message_t* msg,
       peer_platform_addr.inet6.port = ring_port;
       peer_addr_captured = true;
     }
-    net_node_t* node = net_node_create(&salut->sender_id, ring_addr, ring_port);
-    if (node != NULL) {
-      // Store the full sockaddr the QUIC connection reported: v4-mapped v6
-      // collapses to the legacy u32 inside the helper, so v4 nodes keep the
-      // exact state they had before, while pure-v6 peers gain addr6 instead
-      // of an all-zero address. Only call the setter when an address was
-      // actually captured — PLATFORM_AF_INET == 0, so a family check alone
-      // cannot distinguish "not captured" from a memset-zeroed struct.
-      if (peer_addr_captured) {
-        net_node_set_platform_addr(node, &peer_platform_addr);
-      }
-      node->weight = FIND_BLOCK_MIN_WEIGHT;
-      // Direct-QUIC salutation verified the peer's identity (BLAKE3(public_key)
-      // == sender_id), so mark the ring node relay_verified=true — secure-mode
-      // routing gating in find_block/closest_nodes requires this flag.
-      node->relay_verified = true;
-      node->last_gossip_time = (uint64_t)time(NULL) * 1000;
-      net_node_record_success(node);
-      /* Phase 0 churn: ring membership observation (insert may ignore full;
-         latency is constant 0 here — salutation carries no RTT — so every
-         admission is unmeasured by construction). */
-      int insert_result = ring_set_insert(network->rings, node, 0);
-      if (insert_result == -1) {
-        if (network->topology_metrics != NULL) {
-          network->topology_metrics->churn.stats.ring_insert_dropped_full++;
+    net_node_t* existing_ring_node =
+        ring_set_find_by_id(network->rings, &salut->sender_id);
+    if (existing_ring_node != NULL) {
+      /* Phase 3 §3.1: a re-salutation from an already-ringed peer must not
+         create a duplicate ring node — refresh the existing entry instead
+         (mirrors network_add_node_to_ring). */
+      existing_ring_node->last_gossip_time = (uint64_t)time(NULL) * 1000;
+      existing_ring_node->last_seen_ms = existing_ring_node->last_gossip_time;
+      net_node_record_success(existing_ring_node);
+    }
+    if (existing_ring_node == NULL) {
+      net_node_t* node =
+          net_node_create(&salut->sender_id, ring_addr, ring_port);
+      if (node != NULL) {
+        // Store the full sockaddr the QUIC connection reported: v4-mapped v6
+        // collapses to the legacy u32 inside the helper, so v4 nodes keep the
+        // exact state they had before, while pure-v6 peers gain addr6 instead
+        // of an all-zero address. Only call the setter when an address was
+        // actually captured — PLATFORM_AF_INET == 0, so a family check alone
+        // cannot distinguish "not captured" from a memset-zeroed struct.
+        if (peer_addr_captured) {
+          net_node_set_platform_addr(node, &peer_platform_addr);
         }
-      } else if (insert_result == 0) {
-        if (network->topology_metrics != NULL) {
-          network->topology_metrics->churn.stats.ring_admissions_unmeasured++;
+        node->weight = FIND_BLOCK_MIN_WEIGHT;
+        // Direct-QUIC salutation verified the peer's identity
+        // (BLAKE3(public_key) == sender_id), so mark the ring node
+        // relay_verified=true — secure-mode routing gating in
+        // find_block/closest_nodes requires this flag.
+        node->relay_verified = true;
+        node->last_gossip_time = (uint64_t)time(NULL) * 1000;
+        net_node_record_success(node);
+        /* Phase 0 churn: ring membership observation (insert may ignore
+           full; latency is constant 0 here — salutation carries no RTT —
+           so every admission is unmeasured by construction). */
+        int insert_result = ring_set_insert(network->rings, node, 0);
+        if (insert_result == -1) {
+          if (network->topology_metrics != NULL) {
+            network->topology_metrics->churn.stats.ring_insert_dropped_full++;
+          }
+        } else if (insert_result == 0) {
+          if (network->topology_metrics != NULL) {
+            network->topology_metrics->churn.stats
+                .ring_admissions_unmeasured++;
+          }
+        }
+        if (insert_result != 0) {
+          /* Phase 3 §3.1 (OFFS-262): the ring never took ownership —
+             release the created node on any insert failure instead of
+             leaking it. */
+          net_node_destroy(node);
         }
       }
     }
@@ -3049,8 +3070,9 @@ static void network_add_node_to_ring(network_t* network,
       }
       int insert_result = ring_set_insert(network->rings, node, latency_us);
       if (insert_result != 0) {
-        // Insert can fail only on a full ring; destroying is the correct
-        // release (slots are fixed-size; no reclamation).
+        // Insert can still fail on a saturated ring when the replacement
+        // path is not eligible (or the id is rejected); destroying is the
+        // correct release — the ring never took ownership.
         net_node_destroy(node);
       }
       /* Phase 0 churn: ring membership observation (insert may ignore full;
@@ -5110,8 +5132,6 @@ static void network_handle_find_node_response(network_t* network, message_t* msg
          held no measurement). */
       int insert_result = ring_set_insert(network->rings, node, latency_us);
       if (insert_result == -1) {
-        /* full-ring insert leak (pre-existing; ring-full observations:
-           ring_insert_dropped_full). */
         if (network->topology_metrics != NULL) {
           network->topology_metrics->churn.stats.ring_insert_dropped_full++;
         }
@@ -5119,6 +5139,11 @@ static void network_handle_find_node_response(network_t* network, message_t* msg
         if (network->topology_metrics != NULL) {
           network->topology_metrics->churn.stats.ring_admissions_unmeasured++;
         }
+      }
+      if (insert_result != 0) {
+        /* Phase 3 §3.1 (OFFS-262): the ring never took ownership — release
+           the created node on any insert failure instead of leaking it. */
+        net_node_destroy(node);
       }
     }
   }
@@ -8531,8 +8556,6 @@ void network_dispatch(void* state, message_t* msg) {
                  construction). */
               int insert_result = ring_set_insert(network->rings, node, 0);
               if (insert_result == -1) {
-                /* full-ring insert leak (pre-existing; ring-full
-                   observations: ring_insert_dropped_full). */
                 if (network->topology_metrics != NULL) {
                   network->topology_metrics->churn.stats
                       .ring_insert_dropped_full++;
@@ -8542,6 +8565,12 @@ void network_dispatch(void* state, message_t* msg) {
                   network->topology_metrics->churn.stats
                       .ring_admissions_unmeasured++;
                 }
+              }
+              if (insert_result != 0) {
+                /* Phase 3 §3.1 (OFFS-262): the ring never took ownership —
+                   release the created node on any insert failure instead
+                   of leaking it. */
+                net_node_destroy(node);
               }
             }
           }
