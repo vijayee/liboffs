@@ -45,9 +45,15 @@ extern "C" {
 #include "Util/allocator.h"
 #include "Metrics/metrics.h"
 #include "BlockCache/block.h"
+#include "BlockCache/block_cache.h"
+#include "Scheduler/scheduler.h"
+#include "Timer/timer_actor.h"
+#include "Network/message_log.h"
+#include "Network/conn_state.h"
 }
 
 #include <cstdint>
+#include <cstring>
 #include <set>
 #include <vector>
 
@@ -3332,6 +3338,191 @@ TEST(NetworkSyncDispatchTest, FreesFindBlockResponsePayloadOnRelayReceived) {
   free(buf);
   wanted_list_destroy(network->wanted_list);
   free(network);
+}
+
+// === Phase 1 §9 test 2 (truthful storage): a store whose bytes FAIL hash
+// verification (or that carries no bytes at all) is answered with a DECLINE
+// — never accepted, and never admitted into the store-ack pending table. ===
+//
+// The handler runs through the real NETWORK_QUIC_DATA decode/dispatch seam
+// (same pattern as NetworkSyncDispatchTest above), against a FULL network
+// (network_create — authority/rings/hebbian/rate-limits must be live for the
+// verify-and-penalize call). The decline branch conditions, for the record:
+//   network_handle_store_block → capacity 0.0 / NODE_PHASE_INHALE makes
+//   store_block_should_accept probability 1.0 (deterministic ACCEPTED); the
+//   carried bytes fail block_verify_hash inside
+//   network_verify_and_penalize_bad_block → block == NULL → the Phase 1 §1.3
+//   immediate-decline branch (network_send_store_decline — accepted=0,
+//   replicas_remaining=0). The announce-only case (carry_data=0, no bytes)
+//   reaches the same block==NULL branch.
+// Observation seam: the decline records a SENT WIRE_STORE_BLOCK_RESPONSE
+// message_log entry with result==3 (declined) — the same record a real peer
+// would receive as accepted=0. The reply peer is a DIRECT-state connection
+// with no QUIC stream, so the send attempt fails fast after the log entry.
+
+static bool store_block_decline_dispatch_has_declined(
+    const message_log_t* log, uint64_t message_id,
+    const uint8_t block_hash[32]) {
+  if (log == NULL) return false;
+  message_event_t events[MESSAGE_LOG_CAPACITY];
+  size_t count = message_log_query(log, 0, events, MESSAGE_LOG_CAPACITY);
+  for (size_t index = 0; index < count; index++) {
+    if (events[index].type != (uint8_t)WIRE_STORE_BLOCK_RESPONSE) continue;
+    if (events[index].direction != MSG_DIRECTION_SENT) continue;
+    if (events[index].result != 3) continue;  // 3 = declined
+    if (events[index].message_id != message_id) continue;
+    if (memcmp(events[index].block_hash, block_hash, 32) != 0) continue;
+    return true;
+  }
+  return false;
+}
+
+TEST(StoreBlockDeclineDispatch, CorruptBytesAndAnnounceOnlyDecline) {
+  scheduler_pool_t* pool = scheduler_pool_create(1);
+  ASSERT_NE(pool, nullptr);
+  scheduler_pool_start(pool);
+
+  timer_actor_t* timer = timer_actor_create(pool);
+  ASSERT_NE(timer, nullptr);
+
+  config_t config = config_default();
+  authority_t* authority = authority_create(&config);
+  ASSERT_NE(authority, nullptr);
+
+  block_cache_t* cache = block_cache_create(
+      config, (char*)"store_block_decline_dispatch_bc", standard, timer,
+      pool, NULL, 1024 * 1024);
+  ASSERT_NE(cache, nullptr);
+
+  network_t* network = network_create(authority, cache, timer, pool, &config);
+  if (network == nullptr) {
+    block_cache_destroy(cache);
+    timer_actor_destroy(timer);
+    authority_destroy(authority);
+    scheduler_pool_wait_for_idle(pool);
+    scheduler_pool_stop(pool);
+    scheduler_pool_destroy(pool);
+    GTEST_SKIP() << "network init failed";
+  }
+  network->log = (message_log_t*)get_clear_memory(sizeof(message_log_t));
+  message_log_init(network->log);
+
+  // The store's reply sink: a DIRECT-state connection with no QUIC stream —
+  // the decline send fails fast after its message_log entry is recorded.
+  node_id_t sender_id;
+  node_id_generate(&sender_id);
+  peer_connection_t* sender_peer =
+      connection_manager_add(&network->conn_mgr, &sender_id, NULL, NULL);
+  ASSERT_NE(sender_peer, nullptr);
+  sender_peer->conn_state = CONN_STATE_DIRECT;
+
+  // Deterministic accept: capacity 0.0 in the INHALE phase gives an accept
+  // probability of exactly 1.0 (see StoreBlockShouldAcceptTest).
+  ATOMIC_STORE(&network->authority->capacity, 0.0f);
+  ATOMIC_STORE(&network->authority->phase, NODE_PHASE_INHALE);
+
+  const uint64_t corrupt_message_id = 0x5566778899AABBCCULL;
+  static const uint8_t corrupt_bytes[] = {0x01, 0x02, 0x03, 0x04, 0x05};
+
+  // --- Case 1: carried bytes that do NOT hash to the claimed block_hash ---
+  wire_store_block_t corrupt_store;
+  memset(&corrupt_store, 0, sizeof(corrupt_store));
+  corrupt_store.message_id = corrupt_message_id;
+  memset(corrupt_store.block_hash, 0xCC, 32);
+  corrupt_store.block_size = sizeof(corrupt_bytes);
+  corrupt_store.block_fib = 7;
+  corrupt_store.replicas_needed = 0;
+  corrupt_store.max_hops = 6;
+  memcpy(&corrupt_store.path[0], &sender_id, sizeof(node_id_t));
+  corrupt_store.path_len = 1;
+  corrupt_store.start_time = 0;
+  corrupt_store.carry_data = 1;
+  corrupt_store.block_data = (uint8_t*)malloc(sizeof(corrupt_bytes));
+  ASSERT_NE(corrupt_store.block_data, nullptr);
+  memcpy(corrupt_store.block_data, corrupt_bytes, sizeof(corrupt_bytes));
+  corrupt_store.block_data_len = sizeof(corrupt_bytes);
+
+  cbor_item_t* corrupt_encoded = wire_store_block_encode(&corrupt_store);
+  ASSERT_NE(corrupt_encoded, nullptr);
+  size_t corrupt_len = 0;
+  uint8_t* corrupt_buf = serialize_wire_message(corrupt_encoded, &corrupt_len);
+  ASSERT_NE(corrupt_buf, nullptr);
+
+  uint64_t bad_blocks_before = network_bad_blocks_received_value();
+
+  quic_data_payload_t corrupt_data = {};
+  corrupt_data.data = corrupt_buf;
+  corrupt_data.length = corrupt_len;
+  corrupt_data.quic_connection = NULL;
+  message_t corrupt_msg = {};
+  corrupt_msg.type = NETWORK_QUIC_DATA;
+  corrupt_msg.payload = &corrupt_data;
+  corrupt_msg.payload_destroy = NULL;
+  network_dispatch(network, &corrupt_msg);
+
+  free(corrupt_buf);
+  EXPECT_GT(network_bad_blocks_received_value(), bad_blocks_before)
+      << "the hash mismatch must run the bad-block verification path";
+  EXPECT_TRUE(store_block_decline_dispatch_has_declined(
+      network->log, corrupt_message_id, corrupt_store.block_hash))
+      << "failed verification must answer DECLINE (accepted=0)";
+  EXPECT_EQ(network->store_ack_pending_count, 0u)
+      << "a failed verification must not queue a deferred accept";
+
+  /* Stack-allocated wire struct: only its own block_data needs freeing
+     (wire_store_block_destroy also frees the struct itself). */
+  free(corrupt_store.block_data);
+  corrupt_store.block_data = NULL;
+  message_log_clear(network->log);
+
+  // --- Case 2: announce-only store (carry_data=0, no bytes) — nothing to
+  // commit, decline the same way. ---
+  wire_store_block_t announce_store;
+  memset(&announce_store, 0, sizeof(announce_store));
+  announce_store.message_id = corrupt_message_id + 1;
+  memset(announce_store.block_hash, 0xEE, 32);
+  announce_store.block_size = 4096;
+  announce_store.block_fib = 3;
+  announce_store.replicas_needed = 0;
+  announce_store.max_hops = 6;
+  memcpy(&announce_store.path[0], &sender_id, sizeof(node_id_t));
+  announce_store.path_len = 1;
+  announce_store.start_time = 0;
+  announce_store.carry_data = 0;
+
+  cbor_item_t* announce_encoded = wire_store_block_encode(&announce_store);
+  ASSERT_NE(announce_encoded, nullptr);
+  size_t announce_len = 0;
+  uint8_t* announce_buf = serialize_wire_message(announce_encoded, &announce_len);
+  ASSERT_NE(announce_buf, nullptr);
+
+  quic_data_payload_t announce_data = {};
+  announce_data.data = announce_buf;
+  announce_data.length = announce_len;
+  announce_data.quic_connection = NULL;
+  message_t announce_msg = {};
+  announce_msg.type = NETWORK_QUIC_DATA;
+  announce_msg.payload = &announce_data;
+  announce_msg.payload_destroy = NULL;
+  network_dispatch(network, &announce_msg);
+
+  free(announce_buf);
+  EXPECT_TRUE(store_block_decline_dispatch_has_declined(
+      network->log, announce_store.message_id, announce_store.block_hash))
+      << "an announce-only store must be declined (never accepted without "
+         "carried bytes)";
+  EXPECT_EQ(network->store_ack_pending_count, 0u);
+
+  /* Drop the test-added peer before teardown: network_destroy does not
+     deinit the connection manager's peer table. */
+  connection_manager_remove(&network->conn_mgr, &sender_id);
+  network_destroy(network);
+  block_cache_destroy(cache);
+  timer_actor_destroy(timer);
+  authority_destroy(authority);
+  scheduler_pool_wait_for_idle(pool);
+  scheduler_pool_stop(pool);
+  scheduler_pool_destroy(pool);
 }
 
 // --- relay_verified flag (audit #8 relay path) ---

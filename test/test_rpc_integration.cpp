@@ -212,6 +212,35 @@ ChurnCounters parse_churn_response(const std::string& response_text) {
   return counters;
 }
 
+/* A parsed store-lifecycle record: "<msg_id_hex>:<reason_char>:<acks>:<decls>:
+   <need>:<hops>" (reason chars O/Open C/Completed T/Timeout H/No-Hops
+   A/Aborted-no-data — must match test_node_main.c's store reason chars). */
+struct StoreRecord {
+  std::string reason;
+  uint64_t acks = 0;
+  uint64_t declines = 0;
+  uint64_t needed = 0;
+  uint64_t hops = 0;
+};
+
+static bool parse_store_record(const std::string& record, StoreRecord& out) {
+  std::istringstream field_stream(record);
+  std::string msg_id, acks, decls, need, hops;
+  if (!std::getline(field_stream, msg_id, ':') ||
+      !std::getline(field_stream, out.reason, ':') ||
+      !std::getline(field_stream, acks, ':') ||
+      !std::getline(field_stream, decls, ':') ||
+      !std::getline(field_stream, need, ':') ||
+      !std::getline(field_stream, hops)) {
+    return false;
+  }
+  out.acks = strtoull(acks.c_str(), nullptr, 10);
+  out.declines = strtoull(decls.c_str(), nullptr, 10);
+  out.needed = strtoull(need.c_str(), nullptr, 10);
+  out.hops = strtoull(hops.c_str(), nullptr, 10);
+  return true;
+}
+
 }  // namespace
 
 /* ---- Per-process descriptor (for relay) ---- */
@@ -886,6 +915,49 @@ protected:
     return counters;
   }
 
+  /* Poll a node's churn store records until a CLOSED (finalized) store
+     record with a reason char in `reasons` appears (OPEN records are
+     in-flight). Returns the matched record string ("" on timeout) and, via
+     `counters_out`, the last parsed ChurnCounters — Phase 1 §9: the origin's
+     store record is where the finalized accepted/holder count is reported. */
+  std::string wait_for_store_record(int control_fd,
+                                    const std::string& reasons,
+                                    int max_seconds,
+                                    ChurnCounters* counters_out) {
+    ChurnCounters counters;
+    for (int second = 0; second < max_seconds; second++) {
+      std::this_thread::sleep_for(std::chrono::seconds(1));
+      counters = parse_churn_response(send_command(control_fd, CTRL_CHURN));
+      for (const std::string& record : counters.store_records) {
+        StoreRecord parsed;
+        if (parse_store_record(record, parsed) &&
+            !parsed.reason.empty() &&
+            reasons.find(parsed.reason) != std::string::npos) {
+          if (counters_out != nullptr) *counters_out = counters;
+          return record;
+        }
+      }
+    }
+    if (counters_out != nullptr) *counters_out = counters;
+    return "";
+  }
+
+  /* GET capacity from a node (CTRL_SET_CAPACITY round-trips as capacity=). */
+  bool set_node_capacity(int control_fd, float capacity) {
+    std::ostringstream command;
+    command << CTRL_SET_CAPACITY << " " << capacity;
+    std::string response = send_command(control_fd, command.str());
+    return response.find(CTRL_RESP_OK) == 0;
+  }
+
+  /* Parse the block count from a STATUS response
+     ("STATUS node_id=<id> peers=<n> blocks=<n> ..."). */
+  size_t parse_blocks_from_status(const std::string& response) {
+    size_t position = response.find("blocks=");
+    if (position == std::string::npos) return 0;
+    return strtoull(response.c_str() + position + 7, nullptr, 10);
+  }
+
   void clear_events(int control_fd) {
     send_command(control_fd, CTRL_CLEAR_EVENTS);
   }
@@ -1125,6 +1197,38 @@ TEST_F(RpcIntegrationTest, StoreBlockReplicationChain) {
   auto chain = make_chain(3);
   ASSERT_EQ(chain.size(), 3u);
 
+  /* Phase 1 §9: the origin's store record (asserted below) is only
+     meaningful if the PUT actually fanned a declared remote replica out to
+     the chain. Warm the A↔B ring adjacency first — the store fan-out needs
+     B in A's ring above the candidate weight gate, which needs the
+     ping-capacity exchange to land (same reason StoreBlockHebbianDiamond
+     polls its warm-up instead of sleeping a fixed period). */
+  const auto chain_warmup_deadline = std::chrono::steady_clock::now() +
+                                     std::chrono::seconds(60);
+  bool chain_warmed = false;
+  while (!chain_warmed && std::chrono::steady_clock::now() < chain_warmup_deadline) {
+    send_command(chain[0].control_fd,
+        std::string(CTRL_PING_CAPACITY) + " " + chain[1].node_id);
+    send_command(chain[1].control_fd,
+        std::string(CTRL_PING_CAPACITY) + " " + chain[0].node_id);
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    chain_warmed = ring_entry_ready(send_command(chain[0].control_fd, CTRL_RING),
+                                    chain[1].node_id);
+  }
+  EXPECT_TRUE(chain_warmed)
+      << "the chain adjacency never warmed up: B never entered A's ring, "
+      << "so the origin would finalize its shed with no candidate";
+
+  /* Raise B's capacity above the 0.80 exhale threshold BEFORE the PUT: the
+     fan-out store then declines at B, so the stored block stays local-only
+     on A. That makes the shed's PING_BLOCK probe report NOT-found at B —
+     the block enters the shed's PRESERVED set and gets a store-then-delete
+     (the only origin flow that opens an aggregated churn store record; a
+     found-elsewhere block is deleted directly as redundant, with no store
+     record at all). */
+  ASSERT_TRUE(set_node_capacity(chain[1].control_fd, 0.9f))
+      << "SET_CAPACITY 0.9 on node B";
+
   /* Store a block on node A */
   std::string store_resp = send_command(chain[0].control_fd,
       std::string(CTRL_STORE_FILE) + " 100000 2 3");
@@ -1162,6 +1266,194 @@ TEST_F(RpcIntegrationTest, StoreBlockReplicationChain) {
   ASSERT_GT(churn_b_wait.block_reply_events, 0u)
       << "Origin node B should count block reply events after the found "
          "delivery";
+
+  /* Phase 1 §9 test 1 (truthful storage): the finalized shed store reports
+     its DISTINCT verified REMOTE holders. The shed's store-then-delete is
+     the only flow that aggregates origin store records — PUT announces are
+     fire-and-forget (reply_to == NULL, no churn record) — so drive a
+     respiration exhale on the ORIGIN: the block is preserved by the
+     PING_BLOCK probe (B declined the fan-out above), B is lowered back to a
+     real accepting capacity, A gets its second replica peer (C) warmed into
+     the ring, and the cache ceiling is shrunk below the stored content
+     (capacity 1.0 → exhale). B and C both ACCEPT the shed store, their
+     verified-commitment acks fill the declared FANOUT replica slots, the
+     record finalizes with holders, and §1.4's gate deletes the local copy. */
+  ASSERT_TRUE(set_node_capacity(chain[1].control_fd, 0.0f))
+      << "SET_CAPACITY 0.0 on node B (shed store must be accepted)";
+
+  /* Give A a second ring replica (C): with the declared FANOUT replica
+     count of 3 and two hops responding, the origin's pending finalizes once
+     the responses land instead of waiting on the 30s deadline sweep (whose
+     window overlaps the respiration's 30s shed watchdog). */
+  send_command(chain[0].control_fd,
+      std::string(CTRL_ADD_PEER) + " " + chain[2].node_id + " " +
+      std::to_string(chain[2].endpoint_id));
+  send_command(chain[2].control_fd,
+      std::string(CTRL_ADD_PEER) + " " + chain[0].node_id + " " +
+      std::to_string(chain[0].endpoint_id));
+  ASSERT_TRUE(wait_for_peers(chain[0].control_fd, 2))
+      << "node A should peer with C";
+  const auto ac_warmup_deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::seconds(60);
+  bool ac_warmed = false;
+  while (!ac_warmed && std::chrono::steady_clock::now() < ac_warmup_deadline) {
+    send_command(chain[0].control_fd,
+        std::string(CTRL_PING_CAPACITY) + " " + chain[2].node_id);
+    send_command(chain[2].control_fd,
+        std::string(CTRL_PING_CAPACITY) + " " + chain[0].node_id);
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    ac_warmed = ring_entry_ready(send_command(chain[0].control_fd, CTRL_RING),
+                                 chain[2].node_id);
+  }
+  EXPECT_TRUE(ac_warmed)
+      << "C never entered A's ring: the shed's second replica slot has no "
+      << "candidate";
+
+  const size_t blocks_before_shed = parse_blocks_from_status(
+      send_command(chain[0].control_fd, CTRL_STATUS));
+  ASSERT_GE(blocks_before_shed, 1u) << "node A must hold the stored block";
+  std::string max_cap_resp = send_command(chain[0].control_fd,
+      std::string(CTRL_SET_MAX_CAPACITY_BYTES) + " 128000");
+  ASSERT_NE(max_cap_resp.find(CTRL_RESP_OK), std::string::npos)
+      << "SET_MAX_CAPACITY_BYTES on node A: " << max_cap_resp;
+
+  ChurnCounters churn_a_store;
+  std::string origin_store_record = wait_for_store_record(
+      chain[0].control_fd, "CTH", 45, &churn_a_store);
+  ASSERT_FALSE(origin_store_record.empty())
+      << "Node A's shed store should have finalized a record (last churn: "
+      << send_command(chain[0].control_fd, CTRL_CHURN) << ")";
+  StoreRecord finalized;
+  ASSERT_TRUE(parse_store_record(origin_store_record, finalized));
+  EXPECT_GE(finalized.acks, 1u)
+      << "Finalized shed store record must report >= 1 verified remote "
+      << "holder: " << origin_store_record;
+  /* This fixture delivers at least one remote holder, so NO store op may
+     have finalized zero-acked. */
+  EXPECT_EQ(churn_a_store.store_ops_zero_acks, 0u)
+      << "A shed with a reachable verified holder must not count any "
+         "zero-ack store op";
+  /* §1.4's true branch: with a verified holder the shed deletes the local
+     copy — node A's block count must drop. */
+  const size_t blocks_after_shed = parse_blocks_from_status(
+      send_command(chain[0].control_fd, CTRL_STATUS));
+  EXPECT_LT(blocks_after_shed, blocks_before_shed)
+      << "a verified remote holder should shed the origin's local copy "
+      << "(blocks before=" << blocks_before_shed
+      << " after=" << blocks_after_shed << "): " << origin_store_record;
+#endif
+}
+
+/* Phase 1 §9 test 3 (truthful storage): a SHED whose peers decline must
+   (a) finalize its origin store record with acks == 0, closing as a
+   zero-ack store op (the churn zerostore counter moves), and (b) never
+   delete the local copy — the Phase 1 §1.4 shed gate requires
+   accepted && replicas >= 1, so a zero-remote claim keeps the origin's
+   block. Topology: A peers with BOTH B and C (the store's declared
+   FANOUT replica slots), and both are raised to capacity 0.9 BEFORE the
+   PUT — the fan-out declines, so the block stays local-only on A, the
+   PING_BLOCK probe reports NOT-found (preserved set → store-then-delete
+   is issued), and both candidates decline the shed store itself. */
+TEST_F(RpcIntegrationTest, StoreBlockZeroHoldersKeptLocal) {
+#ifndef HAS_MSQUIC
+  GTEST_SKIP() << "msquic not available";
+#else
+  auto chain = make_chain(3);
+  ASSERT_EQ(chain.size(), 3u);
+
+  /* Warm the A↔B and A↔C ring adjacencies (store fan-out needs the
+     candidates above the weight gate; same warm-up as
+     StoreBlockReplicationChain). With both replica peers, the shed's two
+     declines close the origin's pending record immediately instead of the
+     30s deadline sweep. */
+  send_command(chain[0].control_fd,
+      std::string(CTRL_ADD_PEER) + " " + chain[2].node_id + " " +
+      std::to_string(chain[2].endpoint_id));
+  send_command(chain[2].control_fd,
+      std::string(CTRL_ADD_PEER) + " " + chain[0].node_id + " " +
+      std::to_string(chain[0].endpoint_id));
+  ASSERT_TRUE(wait_for_peers(chain[0].control_fd, 2))
+      << "node A should peer with C";
+  const auto chain_warmup_deadline = std::chrono::steady_clock::now() +
+                                     std::chrono::seconds(60);
+  bool ac_warmed = false;
+  while (!ac_warmed && std::chrono::steady_clock::now() < chain_warmup_deadline) {
+    send_command(chain[0].control_fd,
+        std::string(CTRL_PING_CAPACITY) + " " + chain[1].node_id);
+    send_command(chain[0].control_fd,
+        std::string(CTRL_PING_CAPACITY) + " " + chain[2].node_id);
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    ac_warmed = ring_entry_ready(send_command(chain[0].control_fd, CTRL_RING),
+                                 chain[1].node_id) &&
+                ring_entry_ready(send_command(chain[0].control_fd, CTRL_RING),
+                                 chain[2].node_id);
+  }
+  EXPECT_TRUE(ac_warmed)
+      << "the store peer adjacency never warmed up: B/C never entered A's "
+      << "ring, so the shed store could not even be attempted";
+
+  /* Raise BOTH peers above the 0.80 exhale threshold BEFORE the PUT: the
+     fan-out store declines at each of them (zero remote holders, by
+     construction) while the later PING_BLOCK probe still answers. */
+  for (size_t idx = 1; idx < chain.size(); idx++) {
+    ASSERT_TRUE(set_node_capacity(chain[idx].control_fd, 0.9f))
+        << "SET_CAPACITY 0.9 on node " << idx;
+  }
+
+  /* Put on node A: no peer accepts, so the block exists ONLY locally on A —
+     the shed's PING_BLOCK probe reports NOT-found and the block enters the
+     shed's PRESERVED set, which is what gets the store-then-delete issued. */
+  std::string store_resp = send_command(chain[0].control_fd,
+      std::string(CTRL_STORE_FILE) + " 100000 2 3");
+  ASSERT_NE(store_resp.find(CTRL_RESP_HASH), std::string::npos)
+      << "STORE on node A: " << store_resp;
+  std::string block_hash = parse_hash_from_store_response(store_resp);
+  ASSERT_FALSE(block_hash.empty());
+  std::this_thread::sleep_for(std::chrono::seconds(2));
+
+  const size_t blocks_before_shed = parse_blocks_from_status(
+      send_command(chain[0].control_fd, CTRL_STATUS));
+  ASSERT_GE(blocks_before_shed, 1u) << "node A must hold the stored block";
+
+  /* Trigger the shed: capacity 1.0 → exhale on the origin. Both peers
+     decline the store-then-delete; with 3 declared replica slots and only
+     two responders the origin's deadline sweep (30s per request) is what
+     finalizes the zero-ack record (reason T) — poll to 60s so the sweep +
+     margin fit even under a valgrind-slowed tick. Mind the runtime: this
+     single test pays the timeout sweep. */
+  std::string max_cap_resp = send_command(chain[0].control_fd,
+      std::string(CTRL_SET_MAX_CAPACITY_BYTES) + " 128000");
+  ASSERT_NE(max_cap_resp.find(CTRL_RESP_OK), std::string::npos)
+      << "SET_MAX_CAPACITY_BYTES on node A: " << max_cap_resp;
+
+  ChurnCounters churn_a;
+  std::string origin_record = wait_for_store_record(
+      chain[0].control_fd, "CTH", 60, &churn_a);
+  ASSERT_FALSE(origin_record.empty())
+      << "Node A's shed should have finalized its store record (last churn: "
+      << send_command(chain[0].control_fd, CTRL_CHURN) << ")";
+  StoreRecord finalized;
+  ASSERT_TRUE(parse_store_record(origin_record, finalized));
+  EXPECT_EQ(finalized.acks, 0u)
+      << "With every peer at capacity 0.9 the finalized record must report "
+         "zero verified holders: " << origin_record;
+
+  /* The churn zerostore counter (store_ops_zero_acks) must move. */
+  ASSERT_GE(churn_a.store_ops_started, 1u)
+      << "the shed should have opened a store op record";
+  EXPECT_GE(churn_a.store_ops_zero_acks, 1u)
+      << "a zero-remote-holders shed must count as a zero-ack store op";
+
+  /* The origin keeps its local copy: the shed gate (Phase 1 §1.4) never
+     deletes on an unaccepted / zero-remote result. */
+  const size_t blocks_after_shed = parse_blocks_from_status(
+      send_command(chain[0].control_fd, CTRL_STATUS));
+  EXPECT_EQ(blocks_after_shed, blocks_before_shed)
+      << "a zero-holder shed must not delete the origin's local copy "
+      << "(before=" << blocks_before_shed << " after=" << blocks_after_shed
+      << "): " << origin_record;
+  EXPECT_GE(blocks_after_shed, 1u)
+      << "node A must still hold the block when no remote holder verified";
 #endif
 }
 
