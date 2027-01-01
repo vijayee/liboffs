@@ -938,6 +938,31 @@ static void network_cache_pending_prune_requester(network_t* network,
   }
 }
 
+/* Phase 2 §2.3 (WIRE_FIND_CANCEL): purge every FIND_SERVE pending that
+   belongs to the cancelled (origin, message_id) lookup — the async cache
+   fetch would otherwise still answer with a found response after the
+   origin already verified its result. Releases hash + the pending's owner
+   reference exactly as the payload release does. */
+static void network_cache_pending_prune_query(network_t* network,
+                                              const node_id_t* origin_id,
+                                              uint64_t message_id) {
+  if (network == NULL || origin_id == NULL) return;
+  size_t index = 0;
+  while (index < network->cache_pending_count) {
+    const wire_find_block_t* pending_find = &network->cache_pending[index].find;
+    if (network->cache_pending[index].kind ==
+            NETWORK_CACHE_PENDING_FIND_SERVE &&
+        pending_find->message_id == message_id &&
+        node_id_equals(&pending_find->original_source, origin_id)) {
+      network_cache_pending_t dead;
+      network_cache_pending_take(network, index, &dead);
+      network_cache_pending_release(&dead);
+      continue;
+    }
+    index++;
+  }
+}
+
 
 /* The FOUND response for an incoming wire find whose fetch resolved: the
    response path is the incoming path plus self (holder); the data rides
@@ -5428,6 +5453,78 @@ static void network_find_forward(network_t* network,
   }
 }
 
+/* Phase 2 §2.3 (WIRE_FIND_CANCEL): build + flood one find cancel to every
+   connected peer. Sent by the ORIGIN once per verified found event (the
+   caller bumps find_cancels_sent) and reused by the cancel handler for the
+   ttl-bounded single relay. conn_state_send logs a SENT event per peer. */
+static void network_send_find_cancel(network_t* network,
+                                     const node_id_t* origin_id,
+                                     uint64_t message_id,
+                                     const uint8_t* block_hash,
+                                     uint8_t ttl) {
+  if (network == NULL || origin_id == NULL || block_hash == NULL ||
+      network->conn_mgr.peer_count == 0) {
+    return;
+  }
+  wire_find_cancel_t cancel;
+  memset(&cancel, 0, sizeof(cancel));
+  memcpy(&cancel.sender_id, &network->authority->local_id, sizeof(node_id_t));
+  memcpy(&cancel.origin, origin_id, sizeof(node_id_t));
+  cancel.message_id = message_id;
+  memcpy(cancel.block_hash, block_hash, 32);
+  cancel.ttl = ttl;
+
+  cbor_item_t* cbor = wire_find_cancel_encode(&cancel);
+  if (cbor == NULL) return;
+  for (size_t index = 0; index < network->conn_mgr.peer_count; index++) {
+    peer_connection_t* peer = network->conn_mgr.peers[index];
+    if (peer == NULL || !peer->connected) continue;
+    conn_state_send(network, peer, cbor);
+  }
+  cbor_decref(&cbor);
+}
+
+/* Phase 2 §2.3 (WIRE_FIND_CANCEL): a verified found result at the origin
+   stops the outstanding branches of its (origin, message_id) lookup. A node
+   that still has the query in its dup LRU (had_query) prunes its FIND_SERVE
+   pendings and relays the cancel ONCE per node (cancel marker) with a
+   decremented ttl; a node WITHOUT the query does nothing, so the cancel
+   never leaks outside the find's footprint. Bounded by: the footprint
+   filter, the once-per-node marker, and ttl (FORWARD_TTL at the origin). */
+static void network_handle_find_cancel(network_t* network, message_t* msg) {
+  wire_find_cancel_t* cancel = (wire_find_cancel_t*)msg->payload;
+  if (cancel == NULL) return;
+
+  if (network->log != NULL) {
+    message_log_record(network->log, WIRE_FIND_CANCEL, MSG_DIRECTION_RECEIVED,
+                       &cancel->sender_id, cancel->message_id,
+                       cancel->block_hash, 0, &network->hebbian);
+  }
+
+  /* PURE peek — a cancel must not pollute duplicate_query_arrivals or
+     refresh the query window. No-metrics operation cannot tell the
+     footprint and therefore does not relay (observation never suppresses
+     or floods). */
+  if (network->topology_metrics == NULL) return;
+  bool had_query = topology_metrics_churn_query_claimed(
+      network->topology_metrics, &cancel->origin, cancel->message_id);
+  if (!had_query) return;
+
+  /* Stop this node's outstanding work for the cancelled query: the async
+     cache serve pending would still answer found after the origin already
+     verified its result. */
+  network_cache_pending_prune_query(network, &cancel->origin,
+                                    cancel->message_id);
+
+  if (cancel->ttl == 0) return;
+  bool first_relay = topology_metrics_churn_cancel_marked(
+      network->topology_metrics, &cancel->origin, cancel->message_id);
+  if (!first_relay) return;
+  network->topology_metrics->churn.stats.find_cancels_relayed++;
+  network_send_find_cancel(network, &cancel->origin, cancel->message_id,
+                           cancel->block_hash, (uint8_t)(cancel->ttl - 1));
+}
+
 
 static void network_handle_find_block_response(network_t* network, message_t* msg) {
   wire_find_block_response_t* response = (wire_find_block_response_t*)msg->payload;
@@ -5684,6 +5781,25 @@ static void network_handle_find_block_response(network_t* network, message_t* ms
                                               &network->authority->local_id,
                                               CHURN_LOOKUP_FOUND,
                                               response->block_data_len);
+        }
+        /* Phase 2 §2.3 (WIRE_FIND_CANCEL): the origin's VERIFIED SUCCESS —
+           the local requesters were notified and the wanted entry is gone —
+           stops the still-running branches of this (origin, message_id)
+           lookup by flooding one cancel (ttl = FORWARD_TTL). Gated on
+           self == path[0] (this node is the wire origin of the response's
+           lookup) AND the wanted entry being bound to exactly this
+           response's query — a wanted entry for a DIFFERENT (local) search
+           over the same hash must not emit a foreign cancel. ONE
+           find_cancels_sent per event, regardless of the peer fan-out. */
+        if (self_index == 0 && bound_message_id != 0 &&
+            bound_message_id == response->message_id) {
+          network_send_find_cancel(network,
+                                   &network->authority->local_id,
+                                   bound_message_id, response->block_hash,
+                                   FORWARD_TTL);
+          if (network->topology_metrics != NULL) {
+            network->topology_metrics->churn.stats.find_cancels_sent++;
+          }
         }
         buffer_destroy(hash_buf);
       }
@@ -7817,6 +7933,17 @@ void network_dispatch(void* state, message_t* msg) {
           }
           break;
         }
+        case WIRE_FIND_CANCEL: {
+          wire_find_cancel_t* payload = get_clear_memory(sizeof(wire_find_cancel_t));
+          if (wire_find_cancel_decode(wire_msg, payload) == 0) {
+            dispatch_msg.payload = payload;
+            /* No owned buffers — the plain `free` set above releases it. */
+            network_handle_find_cancel(network, &dispatch_msg);
+          } else {
+            free(payload);
+          }
+          break;
+        }
         case WIRE_STORE_BLOCK_RESPONSE: {
           wire_store_block_response_t* payload = get_clear_memory(sizeof(wire_store_block_response_t));
           if (wire_store_block_response_decode(wire_msg, payload) == 0) {
@@ -8581,6 +8708,20 @@ void network_dispatch(void* state, message_t* msg) {
               if (wire_find_node_response_decode(wire_msg, payload) == 0) {
                 dispatch_msg.payload = payload;
                 network_handle_find_node_response(network, &dispatch_msg);
+              } else {
+                free(payload);
+              }
+            }
+            break;
+          }
+          case WIRE_FIND_CANCEL: {
+            wire_find_cancel_t* payload = get_clear_memory(sizeof(wire_find_cancel_t));
+            if (payload != NULL) {
+              if (wire_find_cancel_decode(wire_msg, payload) == 0) {
+                dispatch_msg.payload = payload;
+                /* No owned buffers — plain `free` releases it. */
+                dispatch_msg.payload_destroy = free;
+                network_handle_find_cancel(network, &dispatch_msg);
               } else {
                 free(payload);
               }

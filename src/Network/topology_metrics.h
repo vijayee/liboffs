@@ -84,6 +84,12 @@ typedef struct churn_metrics_stats_t {
   /* Phase 2 §2.3: ONE per duplicate found-response relay dropped (an
      intermediate that already relayed this (origin, message_id) once). */
   uint64_t found_dup_relays_dropped;
+  /* Phase 2 §2.3 (find cancel): ONE per origin CANCEL EVENT (all peers —
+     the per-peer sends are not counted separately). */
+  uint64_t find_cancels_sent;
+  /* ONE per node that RELAYED the cancel ONCE for a (origin, message_id)
+     (cancel-marker claim; repeat cancels for the same query never re-relay). */
+  uint64_t find_cancels_relayed;
   /* background */
   uint64_t seeks_sent;
   uint64_t seek_offers_rx;
@@ -108,6 +114,19 @@ typedef struct churn_response_entry_t {
   node_id_t origin_id;
   uint64_t message_id;
 } churn_response_entry_t;
+
+/* Find-cancel relay marker (Phase 2 §2.3): a node relays a given
+   (origin, message_id) cancel at most once; the second arrival of the same
+   cancel at the same node is a no-op. Kept as a tiny fixed table (separate
+   from the query/response namespaces so repeat cancels never pollute
+   duplicate_query_arrivals or found_dup_relays_dropped); capacity-evict
+   overwrites the oldest slot (index 0, insert order shift). */
+#define CHURN_CANCEL_MARKER_CAPACITY 16
+
+typedef struct churn_cancel_marker_t {
+  node_id_t origin_id;
+  uint64_t message_id;
+} churn_cancel_marker_t;
 
 typedef struct churn_lookup_record_t {
   node_id_t origin_id;
@@ -157,6 +176,11 @@ typedef struct churn_metrics_t {
      stats-independent (rendered nowhere). */
   churn_response_entry_t response_lru[CHURN_RESPONSE_LRU_CAPACITY];
   size_t response_lru_count;
+  /* Find-cancel relay markers: one entry per (origin_id, message_id) this
+     node has already relayed a cancel for. Full table overwrites the oldest
+     (slot 0, insert-order shift). Occupancy is marker_count. */
+  churn_cancel_marker_t cancel_markers[CHURN_CANCEL_MARKER_CAPACITY];
+  size_t marker_count;
   /* Recent lookups ring: records written at index ring_count % capacity;
      overwrite is silent (oldest record). ring_count is monotonic. */
   churn_lookup_record_t ring[CHURN_LOOKUP_RING_CAPACITY];
@@ -233,6 +257,22 @@ bool topology_metrics_churn_query_claim(topology_metrics_t* metrics,
 bool topology_metrics_churn_response_claim(topology_metrics_t* metrics,
                                            const node_id_t* origin_id,
                                            uint64_t message_id);
+/* PURE peek (Phase 2 §2.3 find cancel): reports whether the (origin_id,
+   message_id) key is resident in the dup LRU WITHOUT claiming or counting —
+   a cancel arrival must never pollute duplicate_query_arrivals or refresh
+   the query window. */
+bool topology_metrics_churn_query_claimed(topology_metrics_t* metrics,
+                                          const node_id_t* origin_id,
+                                          uint64_t message_id);
+/* Find-cancel relay marker (Phase 2 §2.3): true = this node has NOT yet
+   relayed a cancel for this (origin, message_id) and now marks it (relay
+   once per node); false = already marked (skip the relay). Capacity-evict
+   overwrites the oldest marker (see churn_metrics_t). Separate from the
+   query/response namespaces so cancel bookkeeping never pollutes
+   duplicate_query_arrivals or found_dup_relays_dropped. */
+bool topology_metrics_churn_cancel_marked(topology_metrics_t* metrics,
+                                          const node_id_t* origin_id,
+                                          uint64_t message_id);
 /* Bump hops_forwarded on the open record matching (origin_id, message_id). */
 void topology_metrics_churn_record_hop(topology_metrics_t* metrics,
                                        const node_id_t* origin_id,

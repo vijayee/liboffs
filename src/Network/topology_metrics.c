@@ -319,6 +319,45 @@ bool topology_metrics_churn_response_claim(topology_metrics_t* metrics,
   return true;
 }
 
+/* Pure read of the dup LRU (no write, no counter — a cancel arrival must
+   not pollute the duplicate-arrival observation record). */
+bool topology_metrics_churn_query_claimed(topology_metrics_t* metrics,
+                                          const node_id_t* origin_id,
+                                          uint64_t message_id) {
+  if (metrics == NULL || origin_id == NULL) return false;
+  return churn_dup_find(&metrics->churn, origin_id, message_id) != NULL;
+}
+
+/* Find-cancel relay marker: the first claim for a (origin_id, message_id)
+   inserts the marker and returns true; repeats return false. The table is
+   capacity-evict without recency: when full, the oldest entry (slot 0)
+   shifts out (memmove preserves insert order). */
+bool topology_metrics_churn_cancel_marked(topology_metrics_t* metrics,
+                                          const node_id_t* origin_id,
+                                          uint64_t message_id) {
+  if (metrics == NULL || origin_id == NULL) return false;
+  churn_metrics_t* churn = &metrics->churn;
+  for (size_t index = 0; index < churn->marker_count; index++) {
+    churn_cancel_marker_t* marker = &churn->cancel_markers[index];
+    if (marker->message_id == message_id &&
+        node_id_equals(&marker->origin_id, origin_id)) {
+      return false;
+    }
+  }
+  if (churn->marker_count < CHURN_CANCEL_MARKER_CAPACITY) {
+    churn->cancel_markers[churn->marker_count].origin_id = *origin_id;
+    churn->cancel_markers[churn->marker_count].message_id = message_id;
+    churn->marker_count++;
+    return true;
+  }
+  /* Full: drop the oldest marker (slot 0) and append at the tail. */
+  memmove(churn->cancel_markers, churn->cancel_markers + 1,
+          (CHURN_CANCEL_MARKER_CAPACITY - 1) * sizeof(churn_cancel_marker_t));
+  churn->cancel_markers[CHURN_CANCEL_MARKER_CAPACITY - 1].origin_id = *origin_id;
+  churn->cancel_markers[CHURN_CANCEL_MARKER_CAPACITY - 1].message_id = message_id;
+  return true;
+}
+
 void topology_metrics_churn_record_hop(topology_metrics_t* metrics,
                                        const node_id_t* origin_id,
                                        uint64_t message_id) {

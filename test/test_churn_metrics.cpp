@@ -190,6 +190,74 @@ TEST_F(ChurnMetrics, ChurnResponseClaimFirstRelayOnly) {
   EXPECT_EQ(metrics_->churn.response_lru_count, 3u);
 }
 
+/* Phase 2 §2.3 (find cancel): the peek is PURE — it reads the dup LRU
+   without claiming, counting, or refreshing, so a cancel arrival leaves
+   duplicate_query_arrivals and the OPEN record's dup_arrivals untouched. */
+TEST_F(ChurnMetrics, ChurnQueryClaimedPurePeek) {
+  node_id_t origin;
+  fill_node_id(&origin, "cafe0000000000000000000000000008");
+  /* Absent key peeks false and writes nothing. */
+  EXPECT_FALSE(topology_metrics_churn_query_claimed(metrics_, &origin, 77));
+  EXPECT_EQ(metrics_->churn.stats.dup_lru_count, 0u);
+  EXPECT_EQ(metrics_->churn.stats.duplicate_query_arrivals, 0u);
+
+  EXPECT_TRUE(topology_metrics_churn_query_claim(metrics_, &origin, 77, 1000));
+  topology_metrics_churn_lookup_open(metrics_, 77, &origin, block_hash, 1000);
+  /* Resident key peeks true — without mutating anything. */
+  EXPECT_TRUE(topology_metrics_churn_query_claimed(metrics_, &origin, 77));
+  EXPECT_TRUE(topology_metrics_churn_query_claimed(metrics_, &origin, 77));
+  EXPECT_EQ(metrics_->churn.stats.duplicate_query_arrivals, 0u);
+  size_t record_slot = (metrics_->churn.ring_count - 1) % CHURN_LOOKUP_RING_CAPACITY;
+  EXPECT_EQ(metrics_->churn.ring[record_slot].dup_arrivals, 0u);
+  EXPECT_EQ(metrics_->churn.stats.dup_lru_count, 1u);
+
+  /* A different origin with the same message id peeks false. */
+  node_id_t other_origin;
+  fill_node_id(&other_origin, "cafe0000000000000000000000000009");
+  EXPECT_FALSE(topology_metrics_churn_query_claimed(metrics_, &other_origin, 77));
+  /* NULL metrics is false (no footprint). */
+  EXPECT_FALSE(topology_metrics_churn_query_claimed(NULL, &origin, 77));
+}
+
+/* Phase 2 §2.3 (find cancel): relay markers. The first mark for a
+   (origin, message_id) claims the single relay (true); repeats are false.
+   Separate from the query namespace: marking does not touch the dup LRU or
+   the counters. The table is capacity-evict without recency: when full the
+   oldest marker (slot 0) shifts out, so an evicted key can be marked again. */
+TEST_F(ChurnMetrics, ChurnCancelMarkerRelayOncePerQuery) {
+  node_id_t origin;
+  fill_node_id(&origin, "cafe000000000000000000000000000a");
+  EXPECT_TRUE(topology_metrics_churn_cancel_marked(metrics_, &origin, 55));
+  EXPECT_FALSE(topology_metrics_churn_cancel_marked(metrics_, &origin, 55));
+  EXPECT_FALSE(topology_metrics_churn_cancel_marked(metrics_, &origin, 55));
+  /* A different message id and a different origin mark independently. */
+  EXPECT_TRUE(topology_metrics_churn_cancel_marked(metrics_, &origin, 56));
+  node_id_t other_origin;
+  fill_node_id(&other_origin, "cafe000000000000000000000000000b");
+  EXPECT_TRUE(topology_metrics_churn_cancel_marked(
+      metrics_, &other_origin, 55));
+  EXPECT_EQ(metrics_->churn.marker_count, 3u);
+  EXPECT_EQ(metrics_->churn.stats.find_cancels_relayed, 0u);
+  EXPECT_EQ(metrics_->churn.stats.duplicate_query_arrivals, 0u);
+  EXPECT_EQ(metrics_->churn.stats.dup_lru_count, 0u);
+
+  /* Capacity-evict: 13 free slots + 3 more markers shift the three
+     originals (55, 56, other-origin's 55) out of the front. */
+  for (uint64_t marker_index = 0; marker_index < CHURN_CANCEL_MARKER_CAPACITY;
+       marker_index++) {
+    EXPECT_TRUE(topology_metrics_churn_cancel_marked(
+        metrics_, &origin, 100 + marker_index));
+  }
+  EXPECT_EQ(metrics_->churn.marker_count, CHURN_CANCEL_MARKER_CAPACITY);
+  EXPECT_FALSE(topology_metrics_churn_cancel_marked(metrics_, &origin, 115))
+      << "the newest marker is still resident";
+
+  /* The oldest marker (origin, 55) was evicted — marking it claims true
+     (and shifts the current oldest, key 100, out of slot 0). */
+  EXPECT_TRUE(topology_metrics_churn_cancel_marked(metrics_, &origin, 55));
+  EXPECT_EQ(metrics_->churn.marker_count, CHURN_CANCEL_MARKER_CAPACITY);
+}
+
 /* The observation hook stays intact: it ignores the claim verdict, so the
    counter bumps for first arrivals too (same as before enforcement). */
 TEST_F(ChurnMetrics, ChurnQueryRxCountsFirstAndRepeatArrivals) {

@@ -302,6 +302,10 @@ cJSON* health_data_to_json_ex(const health_data_t* data,
                             (double)churn->closest_cache_short_circuit);
     cJSON_AddNumberToObject(churn_json, "found_dup_relays_dropped",
                             (double)churn->found_dup_relays_dropped);
+    cJSON_AddNumberToObject(churn_json, "find_cancels_sent",
+                            (double)churn->find_cancels_sent);
+    cJSON_AddNumberToObject(churn_json, "find_cancels_relayed",
+                            (double)churn->find_cancels_relayed);
     cJSON_AddNumberToObject(churn_json, "seeks_sent", (double)churn->seeks_sent);
     cJSON_AddNumberToObject(churn_json, "seek_offers_rx",
                             (double)churn->seek_offers_rx);

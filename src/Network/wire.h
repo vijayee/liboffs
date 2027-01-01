@@ -176,6 +176,21 @@ typedef struct {
   uint32_t block_fib;        /* FIB counter from the holder */
 } wire_find_block_response_t;
 
+// --- FindCancel (Phase 2 §2.3) ---
+// A verified found result at the ORIGIN stops the outstanding branches of
+// that (origin, message_id) lookup: the origin floods one cancel to every
+// connected peer; a node that has the query in its dup LRU prunes its
+// FIND_SERVE pendings and relays the cancel ONCE per node (ttl-bounded),
+// so already-running branches stop serving/forwarding.
+
+typedef struct {
+  node_id_t sender_id;   /* immediate predecessor (observability only) */
+  node_id_t origin;      /* the lookup's original_source (dup-LRU key) */
+  uint64_t  message_id;  /* the find's message_id (dup-LRU key) */
+  uint8_t   block_hash[32];
+  uint8_t   ttl;         /* relay bound; decremented per relay */
+} wire_find_cancel_t;
+
 // --- FindNode ---
 
 typedef struct {
@@ -410,6 +425,9 @@ typedef struct wire_addr_response_t {
 #define WIRE_ANTI_ENTROPY_OFFER     29
 #define WIRE_ANTI_ENTROPY_RESPONSE  38
 
+// --- Finite lookups (Phase 2 §2.3) ---
+#define WIRE_FIND_CANCEL  39
+
 // Mirrored in anti_entropy.h; equality is static-asserted in anti_entropy.c
 // (same mirror convention as WIRE_MAX_VISITED_BLOOM / CLOSEST_NODES_MAX_VISITED).
 #define WIRE_ANTI_ENTROPY_BLOOM_BYTES 512
@@ -517,6 +535,7 @@ cbor_item_t* wire_ping_block_encode(const wire_ping_block_t* msg);
 cbor_item_t* wire_ping_block_response_encode(const wire_ping_block_response_t* msg);
 cbor_item_t* wire_find_block_encode(const wire_find_block_t* msg);
 cbor_item_t* wire_find_block_response_encode(const wire_find_block_response_t* msg);
+cbor_item_t* wire_find_cancel_encode(const wire_find_cancel_t* msg);
 cbor_item_t* wire_find_node_encode(const wire_find_node_t* msg);
 cbor_item_t* wire_find_node_response_encode(const wire_find_node_response_t* msg);
 cbor_item_t* wire_store_block_encode(const wire_store_block_t* msg);
@@ -554,6 +573,7 @@ int wire_ping_block_decode(cbor_item_t* item, wire_ping_block_t* msg);
 int wire_ping_block_response_decode(cbor_item_t* item, wire_ping_block_response_t* msg);
 int wire_find_block_decode(cbor_item_t* item, wire_find_block_t* msg);
 int wire_find_block_response_decode(cbor_item_t* item, wire_find_block_response_t* msg);
+int wire_find_cancel_decode(cbor_item_t* item, wire_find_cancel_t* msg);
 int wire_find_node_decode(cbor_item_t* item, wire_find_node_t* msg);
 int wire_find_node_response_decode(cbor_item_t* item, wire_find_node_response_t* msg);
 int wire_store_block_decode(cbor_item_t* item, wire_store_block_t* msg);

@@ -58,6 +58,10 @@ static constexpr uint8_t WIRE_CLOSEST_NODES_RESPONSE_VAL  = 24;
 static constexpr uint8_t WIRE_MEASURE_NODES_VAL           = 25;
 static constexpr uint8_t WIRE_MEASURE_NODES_RESPONSE_VAL  = 26;
 static constexpr uint8_t WIRE_CLOSEST_NODES_PROGRESS_VAL  [[maybe_unused]] = 27;
+static constexpr uint8_t WIRE_ANTI_ENTROPY_VAL            [[maybe_unused]] = 28;
+static constexpr uint8_t WIRE_ANTI_ENTROPY_OFFER_VAL      [[maybe_unused]] = 29;
+static constexpr uint8_t WIRE_ANTI_ENTROPY_RESPONSE_VAL   [[maybe_unused]] = 38;
+static constexpr uint8_t WIRE_FIND_CANCEL_VAL             = 39;
 
 /* Message direction constants (must match src/Network/message_log.h) */
 static constexpr uint8_t MSG_DIRECTION_SENT_VAL      = 0;
@@ -138,6 +142,8 @@ struct ChurnCounters {
   uint64_t ring_insert_dropped_full = 0;
   uint64_t closest_cache_short_circuit = 0;
   uint64_t found_dup_relays_dropped = 0;
+  uint64_t find_cancels_sent = 0;
+  uint64_t find_cancels_relayed = 0;
   std::vector<std::string> records;
   /* Store-lifecycle records (6 colon-separated fields). */
   std::vector<std::string> store_records;
@@ -146,7 +152,7 @@ struct ChurnCounters {
 namespace {
 
 /* Parse the CHURN_RESP line emitted by handle_churn_cmd.
-   Format: CHURN_RESP <25 pipe-separated counters>|<msg_id_hex>:<reason_char>:
+   Format: CHURN_RESP <27 pipe-separated counters>|<msg_id_hex>:<reason_char>:
    <hops>:<dups>;...|<msg_id>:<reason_char>:<acks>:<decls>:<need>:<hops>;...
    — the record lists ride after the final pipe; store records carry 6
    colon-separated fields vs 4 for lookup records. */
@@ -162,7 +168,7 @@ ChurnCounters parse_churn_response(const std::string& response_text) {
   std::istringstream fields(payload);
   std::string field;
   for (int field_index = 0;
-       field_index < 25 && std::getline(fields, field, '|'); field_index++) {
+       field_index < 27 && std::getline(fields, field, '|'); field_index++) {
     uint64_t value = strtoull(field.c_str(), nullptr, 10);
     switch (field_index) {
       case 0: counters.find_requested = value; break;
@@ -190,6 +196,8 @@ ChurnCounters parse_churn_response(const std::string& response_text) {
       case 22: counters.ring_insert_dropped_full = value; break;
       case 23: counters.closest_cache_short_circuit = value; break;
       case 24: counters.found_dup_relays_dropped = value; break;
+      case 25: counters.find_cancels_sent = value; break;
+      case 26: counters.find_cancels_relayed = value; break;
       default: break;
     }
   }
@@ -1596,6 +1604,133 @@ TEST_F(RpcIntegrationTest, FindBlockVisitedBloomDiamond) {
   /* A->B, A->C (2 forwards from A), B->D (1 forward from B), C->D (1 from C) = 4 max */
   EXPECT_LE(total_forwards, 6u)
       << "Total forwarded FIND_BLOCK messages should be bounded (no loops)";
+#endif
+}
+
+/* Phase 2 §2.3: the origin's VERIFIED found result cancels the still-running
+   branches on the wire. Diamond A-B-D, A-C-D with the block at D: A's find
+   goes out via B and C; the found reaches the origin through ONE branch and
+   A floods one WIRE_FIND_CANCEL to every connected peer. Every node that
+   holds the (origin, message_id) query in its dup LRU (B, C, D) prunes its
+   FIND_SERVE pendings and relays the cancel EXACTLY once (cancel marker);
+   the origin itself never relays (its own find never claimed the LRU). */
+TEST_F(RpcIntegrationTest, FindCancelSuppression) {
+#ifndef HAS_MSQUIC
+  GTEST_SKIP() << "msquic not available";
+#else
+  /* Create diamond topology: A-B-D, A-C-D */
+  auto diamond = make_diamond();
+  ASSERT_EQ(diamond.size(), 4u);
+
+  /* Store a block on D (node 3) */
+  std::string store_resp = send_command(diamond[3].control_fd,
+      std::string(CTRL_STORE_FILE) + " 100000 2 3");
+  ASSERT_NE(store_resp.find(CTRL_RESP_HASH), std::string::npos)
+      << "STORE on node D: " << store_resp;
+
+  std::string block_hash = parse_hash_from_store_response(store_resp);
+  ASSERT_FALSE(block_hash.empty()) << "Failed to parse block hash from: " << store_resp;
+
+  /* Clear event logs on all nodes */
+  for (size_t idx = 0; idx < diamond.size(); idx++) {
+    clear_events(diamond[idx].control_fd);
+  }
+
+  /* Node A (node 0) searches for the block */
+  std::string find_resp = send_command(diamond[0].control_fd,
+      std::string(CTRL_FIND_BLOCK) + " " + block_hash);
+  EXPECT_NE(find_resp.find(CTRL_RESP_OK), std::string::npos)
+      << "FIND_BLOCK from node A: " << find_resp;
+
+  /* The lookup must terminate as FOUND at the origin: the cancel is the
+     verified-success side effect, so the record must close first. */
+  bool origin_found_closed = false;
+  for (int attempt = 0; attempt < 30 && !origin_found_closed; attempt++) {
+    ChurnCounters churn_a = parse_churn_response(
+        send_command(diamond[0].control_fd, CTRL_CHURN));
+    for (const std::string& record : churn_a.records) {
+      size_t reason_position = record.find(':');
+      if (reason_position != std::string::npos &&
+          record[reason_position + 1] == 'F') {
+        origin_found_closed = true;
+        break;
+      }
+    }
+    if (!origin_found_closed) {
+      std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+  }
+  ASSERT_TRUE(origin_found_closed)
+      << "Origin node A should record a closed FOUND lookup";
+
+  /* The origin CANCELS once its result is verified: poll until A has sent
+     at least one cancel (to either child). */
+  bool origin_cancel_sent = false;
+  for (int attempt = 0; attempt < 40 && !origin_cancel_sent; attempt++) {
+    auto events_a = get_events(diamond[0].control_fd);
+    origin_cancel_sent =
+        has_event(events_a, MSG_DIRECTION_SENT_VAL, WIRE_FIND_CANCEL_VAL);
+    if (!origin_cancel_sent) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+  }
+  ASSERT_TRUE(origin_cancel_sent)
+      << "The verified found at the origin should send a WIRE_FIND_CANCEL";
+
+  /* Give the cancel one relay hop to reach the whole diamond. */
+  std::this_thread::sleep_for(std::chrono::seconds(2));
+
+  auto events_a = get_events(diamond[0].control_fd);
+  auto events_b = get_events(diamond[1].control_fd);
+  auto events_c = get_events(diamond[2].control_fd);
+  auto events_d = get_events(diamond[3].control_fd);
+
+  /* The cancel flooded to every connected peer: B and C (each also relay
+     their own copy). */
+  EXPECT_GE(count_events(events_b, MSG_DIRECTION_RECEIVED_VAL, WIRE_FIND_CANCEL_VAL), 1u)
+      << "Node B should have received the find cancel";
+  EXPECT_GE(count_events(events_c, MSG_DIRECTION_RECEIVED_VAL, WIRE_FIND_CANCEL_VAL), 1u)
+      << "Node C should have received the find cancel";
+  EXPECT_GE(count_events(events_d, MSG_DIRECTION_RECEIVED_VAL, WIRE_FIND_CANCEL_VAL), 1u)
+      << "Node D should have received the relayed find cancel";
+
+  /* Relay bounds: each query-holding node relays ONCE — B and C (A's copy)
+     and D (from B's or C's relay) each send at most 2 peer copies, and the
+     receiving node sees at most 2 cancel deliveries (its upstream peers'
+     relays; the origin never re-relays). */
+  EXPECT_LE(count_events(events_b, MSG_DIRECTION_RECEIVED_VAL, WIRE_FIND_CANCEL_VAL), 2u);
+  EXPECT_LE(count_events(events_c, MSG_DIRECTION_RECEIVED_VAL, WIRE_FIND_CANCEL_VAL), 2u);
+  EXPECT_LE(count_events(events_d, MSG_DIRECTION_RECEIVED_VAL, WIRE_FIND_CANCEL_VAL), 2u);
+
+  /* Churn observability: ONE send at the origin, ONE relay per node that
+     held the query, NO relay at the origin. */
+  auto poll_counters = [&](size_t node_index, uint64_t expect_sent,
+                           uint64_t expect_relayed) {
+    ChurnCounters last;
+    for (int attempt = 0; attempt < 40; attempt++) {
+      last = parse_churn_response(
+          send_command(diamond[node_index].control_fd, CTRL_CHURN));
+      if (last.find_cancels_sent == expect_sent &&
+          last.find_cancels_relayed == expect_relayed) {
+        return last;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    return last;
+  };
+  ChurnCounters counters_a =
+      poll_counters(0, 1, 0);
+  EXPECT_EQ(counters_a.find_cancels_sent, 1u)
+      << "The origin cancels exactly once per verified found";
+  EXPECT_EQ(counters_a.find_cancels_relayed, 0u)
+      << "The origin must not relay cancels for its own lookup";
+  for (size_t node_index = 1; node_index <= 3; node_index++) {
+    ChurnCounters counters = poll_counters(node_index, 0, 1);
+    EXPECT_EQ(counters.find_cancels_relayed, 1u)
+        << "Node " << node_index << " must relay the cancel exactly once";
+    EXPECT_EQ(counters.find_cancels_sent, 0u)
+        << "Only the ORIGIN sends an unsolicited cancel";
+  }
 #endif
 }
 

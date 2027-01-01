@@ -34,7 +34,7 @@
 
 - [x] Origin found=1: `wanted_list_get == NULL` → early return before hebbian/EABF/cache/relay (§2.3 duplicate-payload suppression, origin half).
 - [x] Intermediate dup-relay suppression: claim-on-response (second claim namespace: responses (origin,message_id) — relay only the first found response per (origin,id); cache puts still allowed).
-- [ ] `WIRE_FIND_CANCEL 39`: wire_find_cancel_t {message_id, block_hash, origin, ttl} + encode/decode + dispatch arms + handler: on (origin,id) match → stop serving/forwarding (same early-return position as Task A's dup drop) + propagate one further hop (relay along path prefix). Origin cancels at verified-success (first found).
-- [ ] Tests: cancellation e2e (diamond: cancel reached siblings), origin dup-found early-return unit.
+- [x] `WIRE_FIND_CANCEL 39`: wire_find_cancel_t {message_id, block_hash, origin, ttl} + encode/decode + dispatch arms + handler: on (origin,id) match → stop serving/forwarding (same early-return position as Task A's dup drop) + propagate one further hop (relay along path prefix). Origin cancels at verified-success (first found).
+- [x] Tests: cancellation e2e (diamond: cancel reached siblings), origin dup-found early-return unit.
 
 **Order:** A → B → C (A landed independently; C re-planned after A+B soak on the fleet).

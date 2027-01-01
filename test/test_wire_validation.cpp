@@ -281,6 +281,91 @@ TEST(TestWireValidation, RelayChallengeResponseRoundTrip) {
   cbor_decref(&cbor);
 }
 
+TEST(TestWireValidation, FindCancelRoundTrip) {
+  wire_find_cancel_t cancel;
+  memset(&cancel, 0, sizeof(cancel));
+  _fill_test_node_id(&cancel.sender_id, 0x11, "cancel-sender");
+  _fill_test_node_id(&cancel.origin, 0x22, "cancel-origin");
+  cancel.message_id = 0xDEADBEEFCAFEBABEull;
+  for (size_t index = 0; index < 32; index++) {
+    cancel.block_hash[index] = (uint8_t)(0x40 + index);
+  }
+  cancel.ttl = 4;
+
+  cbor_item_t* cbor = wire_find_cancel_encode(&cancel);
+  ASSERT_NE(cbor, nullptr);
+  EXPECT_EQ(wire_get_type(cbor), WIRE_FIND_CANCEL);
+  EXPECT_EQ(cbor_array_size(cbor), (size_t)7);
+
+  wire_find_cancel_t* decoded =
+      (wire_find_cancel_t*)get_clear_memory(sizeof(wire_find_cancel_t));
+  ASSERT_NE(decoded, nullptr);
+  int rc = wire_find_cancel_decode(cbor, decoded);
+  ASSERT_EQ(rc, 0);
+
+  EXPECT_EQ(memcmp(decoded->sender_id.hash, cancel.sender_id.hash,
+                   NODE_ID_HASH_SIZE), 0);
+  EXPECT_EQ(memcmp(decoded->origin.hash, cancel.origin.hash,
+                   NODE_ID_HASH_SIZE), 0);
+  EXPECT_EQ(decoded->message_id, cancel.message_id);
+  EXPECT_EQ(memcmp(decoded->block_hash, cancel.block_hash, 32), 0);
+  EXPECT_EQ(decoded->ttl, 4);
+
+  free(decoded);
+  cbor_decref(&cbor);
+}
+
+TEST(TestWireValidation, FindCancelRejectsWrongTypeAndShortArray) {
+  /* Wrong type byte in position 0. */
+  cbor_item_t* cbor = cbor_new_definite_array(7);
+  cbor_item_t* entry;
+  entry = cbor_build_uint8(WIRE_PING); cbor_array_push(cbor, entry); cbor_decref(&entry);
+  entry = _build_node_id_array(); cbor_array_push(cbor, entry); cbor_decref(&entry);
+  entry = _build_node_id_array(); cbor_array_push(cbor, entry); cbor_decref(&entry);
+  entry = cbor_build_uint64(1); cbor_array_push(cbor, entry); cbor_decref(&entry);
+  entry = cbor_build_uint64(2); cbor_array_push(cbor, entry); cbor_decref(&entry);
+  uint8_t hash[32] = {0};
+  entry = cbor_build_bytestring(hash, 32); cbor_array_push(cbor, entry); cbor_decref(&entry);
+  entry = cbor_build_uint8(6); cbor_array_push(cbor, entry); cbor_decref(&entry);
+
+  wire_find_cancel_t* decoded =
+      (wire_find_cancel_t*)get_clear_memory(sizeof(wire_find_cancel_t));
+  ASSERT_NE(decoded, nullptr);
+  EXPECT_NE(wire_find_cancel_decode(cbor, decoded), 0);
+  free(decoded);
+  cbor_decref(&cbor);
+
+  /* 6 elements (short by one). */
+  cbor_item_t* short_array = cbor_new_definite_array(6);
+  entry = cbor_build_uint8(WIRE_FIND_CANCEL); cbor_array_push(short_array, entry); cbor_decref(&entry);
+  entry = _build_node_id_array(); cbor_array_push(short_array, entry); cbor_decref(&entry);
+  entry = _build_node_id_array(); cbor_array_push(short_array, entry); cbor_decref(&entry);
+  entry = cbor_build_uint64(1); cbor_array_push(short_array, entry); cbor_decref(&entry);
+  entry = cbor_build_uint64(2); cbor_array_push(short_array, entry); cbor_decref(&entry);
+  entry = cbor_build_bytestring(hash, 32); cbor_array_push(short_array, entry); cbor_decref(&entry);
+  decoded = (wire_find_cancel_t*)get_clear_memory(sizeof(wire_find_cancel_t));
+  ASSERT_NE(decoded, nullptr);
+  EXPECT_NE(wire_find_cancel_decode(short_array, decoded), 0);
+  EXPECT_EQ(decoded->ttl, 0) << "short array must not write the ttl field";
+  free(decoded);
+  cbor_decref(&short_array);
+
+  /* Wrong hash bytestring length. */
+  cbor_item_t* bad_hash = cbor_new_definite_array(7);
+  entry = cbor_build_uint8(WIRE_FIND_CANCEL); cbor_array_push(bad_hash, entry); cbor_decref(&entry);
+  entry = _build_node_id_array(); cbor_array_push(bad_hash, entry); cbor_decref(&entry);
+  entry = _build_node_id_array(); cbor_array_push(bad_hash, entry); cbor_decref(&entry);
+  entry = cbor_build_uint64(1); cbor_array_push(bad_hash, entry); cbor_decref(&entry);
+  entry = cbor_build_uint64(2); cbor_array_push(bad_hash, entry); cbor_decref(&entry);
+  entry = cbor_build_bytestring(hash, 31); cbor_array_push(bad_hash, entry); cbor_decref(&entry);
+  entry = cbor_build_uint8(6); cbor_array_push(bad_hash, entry); cbor_decref(&entry);
+  decoded = (wire_find_cancel_t*)get_clear_memory(sizeof(wire_find_cancel_t));
+  ASSERT_NE(decoded, nullptr);
+  EXPECT_NE(wire_find_cancel_decode(bad_hash, decoded), 0);
+  free(decoded);
+  cbor_decref(&bad_hash);
+}
+
 TEST(TestWireValidation, RelayChallengeRejectsWrongType) {
   cbor_item_t* cbor = cbor_new_definite_array(4);
   cbor_item_t* entry;

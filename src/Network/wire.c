@@ -1327,6 +1327,73 @@ int wire_find_block_response_decode(cbor_item_t* item, wire_find_block_response_
   return 0;
 }
 
+// --- FindCancel (Phase 2 §2.3) ---
+
+cbor_item_t* wire_find_cancel_encode(const wire_find_cancel_t* msg) {
+  cbor_item_t* array = cbor_new_definite_array(7);
+  cbor_item_t* item;
+
+  item = cbor_build_uint8(WIRE_FIND_CANCEL);
+  (void)cbor_array_push(array, item);
+  cbor_decref(&item);
+
+  cbor_item_t* sender = _node_id_encode(&msg->sender_id);
+  (void)cbor_array_push(array, sender);
+  cbor_decref(&sender);
+
+  cbor_item_t* origin = _node_id_encode(&msg->origin);
+  (void)cbor_array_push(array, origin);
+  cbor_decref(&origin);
+
+  item = cbor_build_uint64(msg->message_id >> 32);
+  (void)cbor_array_push(array, item);
+  cbor_decref(&item);
+
+  item = cbor_build_uint64(msg->message_id & 0xFFFFFFFF);
+  (void)cbor_array_push(array, item);
+  cbor_decref(&item);
+
+  item = cbor_build_bytestring(msg->block_hash, 32);
+  (void)cbor_array_push(array, item);
+  cbor_decref(&item);
+
+  item = cbor_build_uint8(msg->ttl);
+  (void)cbor_array_push(array, item);
+  cbor_decref(&item);
+
+  return array;
+}
+
+int wire_find_cancel_decode(cbor_item_t* item, wire_find_cancel_t* msg) {
+  if (!cbor_isa_array(item) || cbor_array_size(item) < 7) return -1;
+  uint8_t type_byte;
+  if (_array_get_uint8(item, 0, &type_byte) != 0 || type_byte != WIRE_FIND_CANCEL) return -1;
+  cbor_item_t* sender = cbor_array_get(item, 1);
+  int sender_rc = _node_id_decode(sender, &msg->sender_id);
+  cbor_decref(&sender);
+  if (sender_rc != 0) return sender_rc;
+  cbor_item_t* origin = cbor_array_get(item, 2);
+  int origin_rc = _node_id_decode(origin, &msg->origin);
+  cbor_decref(&origin);
+  if (origin_rc != 0) return origin_rc;
+  /* Width-safe (libcbor getter trap): _array_get_int accepts any unsigned
+     width the peer chose to encode the halves with. */
+  uint64_t id_hi, id_lo;
+  if (_array_get_int(item, 3, &id_hi) != 0) return -1;
+  if (_array_get_int(item, 4, &id_lo) != 0) return -1;
+  msg->message_id = (id_hi << 32) | id_lo;
+  const uint8_t* hash_data; size_t hash_len;
+  cbor_item_t* hash = _array_get_bytestring(item, 5, &hash_data, &hash_len);
+  if (hash == NULL || hash_len != 32) {
+    if (hash != NULL) cbor_decref(&hash);
+    return -1;
+  }
+  memcpy(msg->block_hash, hash_data, 32);
+  cbor_decref(&hash);
+  if (_array_get_uint8(item, 6, &msg->ttl) != 0) return -1;
+  return 0;
+}
+
 // --- StoreBlock ---
 
 cbor_item_t* wire_store_block_encode(const wire_store_block_t* msg) {

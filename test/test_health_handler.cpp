@@ -143,6 +143,8 @@ TEST(HealthHandler, CollectTopologyMetrics) {
   metrics->churn.stats.route_sel_ring = 6;
   metrics->churn.stats.ring_admissions_unmeasured = 3;
   metrics->churn.stats.found_dup_relays_dropped = 8;
+  metrics->churn.stats.find_cancels_sent = 2;
+  metrics->churn.stats.find_cancels_relayed = 3;
 
   health_context_t ctx;
   memset(&ctx, 0, sizeof(ctx));
@@ -162,6 +164,8 @@ TEST(HealthHandler, CollectTopologyMetrics) {
   ASSERT_EQ(data.churn.route_sel_ring, 6u);
   ASSERT_EQ(data.churn.ring_admissions_unmeasured, 3u);
   ASSERT_EQ(data.churn.found_dup_relays_dropped, 8u);
+  ASSERT_EQ(data.churn.find_cancels_sent, 2u);
+  ASSERT_EQ(data.churn.find_cancels_relayed, 3u);
   ASSERT_EQ(data.has_churn, 1u);
 
   network_destroy(network);
@@ -250,6 +254,8 @@ TEST(HealthHandler, ToJsonIncludesChurnBlock) {
   data.churn.store_ops_started = 4;
   data.churn.store_ops_zero_acks = 2;
   data.churn.found_dup_relays_dropped = 5;
+  data.churn.find_cancels_sent = 1;
+  data.churn.find_cancels_relayed = 4;
   data.churn_ring_count = 1;
   data.store_ring_count = 1;
   data.store_ring[0].message_id = 0x22;
@@ -294,6 +300,8 @@ TEST(HealthHandler, ToJsonIncludesChurnBlock) {
   EXPECT_NE(text.find("\"store_ops_started\":4"), std::string::npos);
   EXPECT_NE(text.find("\"store_ops_zero_acks\":2"), std::string::npos);
   EXPECT_NE(text.find("\"found_dup_relays_dropped\":5"), std::string::npos);
+  EXPECT_NE(text.find("\"find_cancels_sent\":1"), std::string::npos);
+  EXPECT_NE(text.find("\"find_cancels_relayed\":4"), std::string::npos);
   EXPECT_NE(text.find("\"store_ops\""), std::string::npos);
   EXPECT_GT(text.find("\"store_ops\""), text.find("\"lookups\""));
   EXPECT_NE(text.find("\"message_id\":\"00000022\""), std::string::npos);
