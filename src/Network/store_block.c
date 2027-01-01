@@ -97,7 +97,8 @@ store_block_result_e store_block_execute(
     const store_block_state_t* state,
     net_node_t** next_hops,
     size_t* next_hop_count,
-    churn_route_tally_t* route_out) {
+    churn_route_tally_t* route_out,
+    uint8_t replication_only) {
   if (state == NULL || local_id == NULL || next_hops == NULL || next_hop_count == NULL) {
     return STORE_BLOCK_DECLINED;
   }
@@ -106,8 +107,11 @@ store_block_result_e store_block_execute(
 
   // Step 1: Check SHOULD-ACCEPT
   log_error("store:ann cap=%.3f phase=%d size=%u fib=%u", local_capacity, (int)local_phase, (unsigned)state->block_size, state->block_fib);
+  /* Phase 1 (§1.1): acceptance and replication are separate decisions — a
+     replication_only caller asks for hops even when it would accept locally. */
   if (store_block_should_accept(local_capacity, local_phase, state->block_hash,
-                                state->block_size, state->block_fib)) {
+                                state->block_size, state->block_fib) &&
+      !replication_only) {
     return STORE_BLOCK_ACCEPTED;
   }
 

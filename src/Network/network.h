@@ -54,6 +54,14 @@ typedef struct closest_nodes_pending_t {
 // the deadline passes — swept by NETWORK_REQUEST_TIMEOUT_TICK), the origin
 // sends a single aggregated NETWORK_STORE_BLOCK_RESULT to reply_to with the
 // actual replica count. See audit #21.
+//
+// Phase 1 (§1.2): holders[] records the DISTINCT verified-accepting REMOTE
+// holders, as reported by each accept response's `holder` field, deduped by
+// node id and capped at STORE_PENDING_HOLDERS_MAX. The finalized result
+// reports accepted = holder_count > 0 and replicas = holder_count — remote
+// commitments only; the local origin copy is not counted.
+#define STORE_PENDING_HOLDERS_MAX 8
+
 typedef struct store_pending_t {
   uint64_t message_id;
   actor_t* reply_to;
@@ -61,7 +69,9 @@ typedef struct store_pending_t {
   uint32_t fib;
   uint8_t replicas_needed;
   uint8_t replicas_remaining;
-  uint8_t accepted_count;
+  uint8_t accepted_count;  /* raw ack telemetry (aggregation counter) */
+  node_id_t holders[STORE_PENDING_HOLDERS_MAX]; /* distinct accepting holders */
+  uint8_t holder_count;
   uint64_t deadline_ms;    /* 0 = no deadline (back-compat; never swept) */
 } store_pending_t;
 

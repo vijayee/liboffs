@@ -54,6 +54,12 @@ bool store_block_should_accept(float local_capacity, node_phase_e local_phase,
 
 // Execute StoreBlock handler logic
 // Returns result code and populates next_hops for FORWARDING result
+// If replication_only is set, the SHOULD-ACCEPT early return is suppressed:
+// Phase 1 (§1.1): acceptance and replication are separate decisions — a
+// replication_only caller asks for hops even when it would accept locally
+// (the origin's carry-result flow always fans out its declared replicas),
+// while peer handlers and tests pass 0 for the legacy accept-or-forward
+// behavior.
 store_block_result_e store_block_execute(
     eabf_table_t* eabf_table,
     connection_manager_t* conn_mgr,
@@ -66,6 +72,7 @@ store_block_result_e store_block_execute(
     net_node_t** next_hops,
     size_t* next_hop_count,
     /* Observation-only: NULL-tolerant route-choice tally (rejected/selected) */
-    churn_route_tally_t* route_out);
+    churn_route_tally_t* route_out,
+    uint8_t replication_only);
 
 #endif // OFFS_STORE_BLOCK_H

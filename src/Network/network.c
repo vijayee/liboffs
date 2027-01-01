@@ -1363,7 +1363,9 @@ static void network_handle_store_carry_result(
       &state,
       next_hops,
       &next_hop_count,
-      &route_tally);
+      &route_tally,
+      /* Phase 1 (§1.1): the origin always fans out its declared remote
+         replicas, even when it would accept the block locally. */ 1);
 
   /* Phase 0 churn: route-choice aggregation (observation only). */
   topology_metrics_churn_route_observed(network->topology_metrics, &route_tally);
@@ -1409,16 +1411,15 @@ static void network_handle_store_carry_result(
   // Aggregate the forward_result if a reply_to was provided. The origin sends
   // a single NETWORK_STORE_BLOCK_RESULT once all remote replicas respond
   // (or the deadline passes — swept by NETWORK_REQUEST_TIMEOUT_TICK).
-  // The local decision counts as one acceptance if forward_result == ACCEPTED.
-  // See audit #21.
+  // Phase 1 (§1.2): only DISTINCT accepting REMOTE holders count — the
+  // local origin copy is not a remote commitment. See audit #21.
   if (pending->reply_to != NULL) {
     /* Phase 0 churn: open the origin store record (ack + finalize hooks
        correlate by message_id). Only pending-tracked stores are recorded —
        reply_to == NULL stores have no aggregation to observe. The record
-       counts REMOTE acknowledgments only; the pending's local-accept seed
-       (accepted_count = 1 below) is not reflected in the record. No
-       per-hop send-success count exists (conn_state_send return is not
-       checked), so hops_sent mirrors next_hop_count. */
+       counts REMOTE acknowledgments only. No per-hop send-success count
+       exists (conn_state_send return is not checked), so hops_sent mirrors
+       next_hop_count. */
     topology_metrics_churn_store_open(network->topology_metrics,
                                       state.message_id, result->hash->data,
                                       state.replicas_needed,
@@ -1429,10 +1430,6 @@ static void network_handle_store_carry_result(
         network, state.message_id, pending->reply_to, result->hash,
         state.block_fib, state.replicas_needed, deadline_ms);
     if (store_entry != NULL) {
-      // The local decision counts as one replica if we stored locally.
-      if (forward_result == STORE_BLOCK_ACCEPTED) {
-        store_entry->accepted_count = 1;
-      }
       // If we didn't forward (no next hops), the forward_result is final — the
       // origin can be notified immediately. Otherwise, replicas_remaining
       // tracks the outstanding remote responses.
@@ -3632,8 +3629,30 @@ static store_pending_t* network_store_pending_append(network_t* network,
   entry->replicas_needed = replicas_needed;
   entry->replicas_remaining = replicas_needed;
   entry->accepted_count = 0;
+  memset(entry->holders, 0, sizeof(entry->holders));
+  entry->holder_count = 0;
   entry->deadline_ms = deadline_ms;
   return entry;
+}
+
+// Record an accepting REMOTE holder on the pending entry, deduped by node id
+// (the same hop re-acking must not inflate the final replica count). On
+// overflow past STORE_PENDING_HOLDERS_MAX with a NEW holder, the holder is
+// dropped (logged once): a truthful under-count beats double-counting —
+// Phase 1 (§1.2) sheds on holder_count, so inflating it is the unsafe
+// direction.
+static void network_store_pending_add_holder(store_pending_t* pending,
+                                             const node_id_t* holder) {
+  if (pending == NULL || holder == NULL) return;
+  for (uint8_t index = 0; index < pending->holder_count; index++) {
+    if (node_id_equals(&pending->holders[index], holder)) return;
+  }
+  if (pending->holder_count >= STORE_PENDING_HOLDERS_MAX) {
+    log_error("store: holder table full (%d) — dropping holder %s from the "
+              "finalized count", pending->holder_count, holder->str);
+    return;
+  }
+  pending->holders[pending->holder_count++] = *holder;
 }
 
 static store_pending_t* network_store_pending_find(network_t* network,
@@ -3658,9 +3677,10 @@ static void network_store_pending_remove(network_t* network, size_t index) {
 }
 
 // Send the aggregated StoreBlock result to reply_to and remove the entry.
-// `accepted` is 1 if at least one replica (local or remote) accepted.
-// `churn_reason` closes the observation record opened at the origin
-// fan-out (COMPLETED / TIMEOUT / NO_HOPS).
+// Phase 1 (§1.2): the result reports DISTINCT verified accepting holders;
+// remote commitments only — the local origin copy is not counted (§1.4 shed
+// semantics). `churn_reason` closes the observation record opened at the
+// origin fan-out (COMPLETED / TIMEOUT / NO_HOPS).
 static void network_store_pending_finalize(network_t* network,
                                             store_pending_t* entry,
                                             size_t entry_index,
@@ -3672,8 +3692,10 @@ static void network_store_pending_finalize(network_t* network,
   network_store_block_result_payload_t* result_payload =
       get_clear_memory(sizeof(network_store_block_result_payload_t));
   if (result_payload != NULL) {
-    result_payload->accepted = entry->accepted_count > 0 ? 1 : 0;
-    result_payload->replicas = (uint32_t)entry->accepted_count;
+    /* Phase 1 (§1.2): accepted_count stays as raw ack telemetry, but the
+       reported truth is the deduped holder set. */
+    result_payload->accepted = entry->holder_count > 0 ? 1 : 0;
+    result_payload->replicas = (uint32_t)entry->holder_count;
     result_payload->hash = REFERENCE(entry->hash, buffer_t);
     result_payload->reply_to = NULL;
     message_t result_msg = {0};
@@ -5679,7 +5701,9 @@ static void network_handle_store_block(network_t* network, message_t* msg) {
       &state,
       next_hops,
       &next_hop_count,
-      &route_tally);
+      &route_tally,
+      /* Not the origin's carry-result flow: a peer handler accepts locally
+         per SHOULD-ACCEPT and forwards only the remaining replica slots. */ 0);
 
   /* Phase 0 churn: route-choice aggregation (observation only). */
   topology_metrics_churn_route_observed(network->topology_metrics, &route_tally);
@@ -6135,6 +6159,10 @@ static void network_handle_store_block_response(network_t* network, message_t* m
                                                              response->message_id);
       if (pending != NULL) {
         if (response->accepted) {
+          /* Phase 1 (§1.2): record the verified-accepting holder (deduped)
+             before the raw-ack bump — the finalize's accepted/replicas
+             report keys on the distinct holder set. */
+          network_store_pending_add_holder(pending, &response->holder);
           pending->accepted_count++;
         }
         if (pending->replicas_remaining > 0) {

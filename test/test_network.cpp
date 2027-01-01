@@ -1490,7 +1490,7 @@ TEST_F(StoreBlockTest, NullStateReturnsDeclined) {
 
   store_block_result_e result = store_block_execute(
       &eabf_table, NULL, rings, &local_id, 0.3f, NODE_PHASE_INHALE,
-      NULL, next_hops, &next_hop_count, NULL);
+      NULL, next_hops, &next_hop_count, NULL, 0);
 
   EXPECT_EQ(result, STORE_BLOCK_DECLINED);
 }
@@ -1505,7 +1505,7 @@ TEST_F(StoreBlockTest, MaxHopsZeroReturnsMaxHopsReached) {
 
   store_block_result_e result = store_block_execute(
       &eabf_table, NULL, rings, &local_id, 0.9f, NODE_PHASE_NEUTRAL,
-      &state, next_hops, &next_hop_count, NULL);
+      &state, next_hops, &next_hop_count, NULL, 0);
 
   EXPECT_EQ(result, STORE_BLOCK_MAX_HOPS_REACHED);
 }
@@ -1533,7 +1533,7 @@ TEST_F(StoreBlockTest, LowCapacityAccepts) {
 
     store_block_result_e result = store_block_execute(
         &eabf_table, NULL, rings, &local_id, 0.2f, NODE_PHASE_INHALE,
-        &state, next_hops, &next_hop_count, NULL);
+        &state, next_hops, &next_hop_count, NULL, 0);
     if (result == STORE_BLOCK_ACCEPTED) {
       accepts++;
     }
@@ -1580,7 +1580,7 @@ TEST_F(StoreBlockTest, HighCapacityForwards) {
   // High capacity (0.9) → decline locally, forward to peers with room
   store_block_result_e result = store_block_execute(
       &eabf_table, NULL, rings, &local_id, 0.9f, NODE_PHASE_NEUTRAL,
-      &state, next_hops, &next_hop_count, NULL);
+      &state, next_hops, &next_hop_count, NULL, 0);
 
   EXPECT_EQ(result, STORE_BLOCK_FORWARDING);
   EXPECT_GT(next_hop_count, 0u);
